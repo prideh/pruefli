@@ -129,8 +129,7 @@ describe('Feature: Soft Duplicate Student Name Warning in Single-Add Dialogs (Is
 
   it('integriert die weiche Duplikat-Warnung und Bestaetigungs-Schaltflaeche in allen drei Einzel-Dialogen', () => {
     const dialogFiles = [
-      '../../app/classes/[id]/page.tsx',
-      '../../app/exams/[id]/page.tsx',
+      '../../components/AddStudentDialog.tsx',
       '../../app/dashboard/page.tsx',
     ];
 
@@ -138,12 +137,18 @@ describe('Feature: Soft Duplicate Student Name Warning in Single-Add Dialogs (Is
       const source = fs.readFileSync(path.resolve(__dirname, relPath), 'utf-8');
       expect(source).toContain('hasDuplicateStudentName');
       expect(source).toContain('DUPLICATE_STUDENT_NAME_WARNING');
-      expect(source).toContain('confirmDuplicateStudent');
+      expect(source).toMatch(/confirmDuplicate/);
       expect(source).toContain(
         '<Alert severity="warning">{DUPLICATE_STUDENT_NAME_WARNING}</Alert>'
       );
       expect(source).toContain("'Trotzdem hinzufügen'");
       expect(source).not.toContain('\u00df');
+    }
+
+    for (const pagePath of ['../../app/classes/[id]/page.tsx', '../../app/exams/[id]/page.tsx']) {
+      const pageSource = fs.readFileSync(path.resolve(__dirname, pagePath), 'utf-8');
+      expect(pageSource).toContain('<AddStudentDialog');
+      expect(pageSource).not.toContain('\u00df');
     }
   });
 });

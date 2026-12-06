@@ -57,11 +57,13 @@ import ErrorState from '@/components/ErrorState';
 import { parseSchoolSystemRosterInput, type DetectedRosterFormat } from '@/lib/school-systems';
 import {
   useDataCache,
+  invalidateCache,
   invalidateClasses,
   invalidateExams,
   invalidateSubmissions,
   invalidateStudents,
 } from '@/lib/dataCache';
+import { AddStudentDialog } from '@/components/AddStudentDialog';
 import {
   resolveTeacherSubjects,
   computeClassSubjectBreakdown,
@@ -70,8 +72,6 @@ import {
   formatClassDeletionConsequences,
   isClassDeleteConfirmationValid,
   formatClassDeletedCompletionMessage,
-  DUPLICATE_STUDENT_NAME_WARNING,
-  hasDuplicateStudentName,
   type ClassSubjectStatItem,
   type ClassDeletionImpact,
 } from '@/lib/grading';
@@ -213,8 +213,6 @@ export default function ClassDetailsPage() {
 
   // Dialogs States
   const [openAddStudent, setOpenAddStudent] = useState(false);
-  const [newStudentName, setNewStudentName] = useState('');
-  const [confirmDuplicateStudent, setConfirmDuplicateStudent] = useState(false);
   const [studentActionLoading, setStudentActionLoading] = useState(false);
   const [studentActionError, setStudentActionError] = useState('');
 
@@ -437,27 +435,14 @@ export default function ClassDetailsPage() {
   };
 
   // ADD Student
-  const handleAddStudent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newStudentName.trim()) {
-      setStudentActionError('Bitte gib einen Namen an.');
-      return;
-    }
-
-    if (hasDuplicateStudentName(students, newStudentName) && !confirmDuplicateStudent) {
-      setStudentActionError('');
-      setConfirmDuplicateStudent(true);
-      return;
-    }
-
-    setStudentActionLoading(true);
-    setStudentActionError('');
-
+  const handleAddStudent = async (
+    trimmedName: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     try {
       const res = await fetch(`/api/classes/${classId}/students`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newStudentName }),
+        body: JSON.stringify({ name: trimmedName }),
       });
 
       if (!res.ok) {
@@ -465,19 +450,22 @@ export default function ClassDetailsPage() {
           res,
           'Schüler/in konnte nicht eingeschrieben werden.'
         );
-        setStudentActionError(errorMsg);
-        return;
+        return { ok: false, error: errorMsg };
       }
 
-      setOpenAddStudent(false);
-      setNewStudentName('');
-      setConfirmDuplicateStudent(false);
-      invalidateStudents(undefined, classId);
       await fetchData(); // Refresh data
+      invalidateCache(
+        (key) =>
+          key === '/api/students' ||
+          key === '/api/classes' ||
+          key.startsWith('/api/exams/')
+      );
+      return { ok: true };
     } catch (err) {
-      setStudentActionError(err instanceof Error ? err.message : 'Fehler beim Hinzufügen.');
-    } finally {
-      setStudentActionLoading(false);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Fehler beim Hinzufügen.',
+      };
     }
   };
 
@@ -1320,11 +1308,7 @@ export default function ClassDetailsPage() {
                   variant="outlined"
                   startIcon={<AddIcon />}
                   disabled={isArchived}
-                  onClick={() => {
-                    setStudentActionError('');
-                    setConfirmDuplicateStudent(false);
-                    setOpenAddStudent(true);
-                  }}
+                  onClick={() => setOpenAddStudent(true)}
                   sx={{
                     borderRadius: '8px',
                     textTransform: 'none',
@@ -1364,11 +1348,7 @@ export default function ClassDetailsPage() {
                     <Button
                       variant="contained"
                       startIcon={<AddIcon />}
-                      onClick={() => {
-                        setStudentActionError('');
-                        setConfirmDuplicateStudent(false);
-                        setOpenAddStudent(true);
-                      }}
+                      onClick={() => setOpenAddStudent(true)}
                       sx={{
                         borderRadius: '8px',
                         textTransform: 'none',
@@ -1390,6 +1370,7 @@ export default function ClassDetailsPage() {
                 )}
               </Box>
             ) : (
+              <>
               <TableContainer
                 component={Box}
                 sx={{ border: '1px solid #f1f5f9', borderRadius: '8px' }}
@@ -1494,6 +1475,44 @@ export default function ClassDetailsPage() {
                   </TableBody>
                 </Table>
               </TableContainer>
+              {!isArchived && (
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  sx={{ mt: 2, flexWrap: 'wrap', gap: 1, alignItems: 'center' }}
+                >
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    startIcon={<AddIcon />}
+                    onClick={() => setOpenAddStudent(true)}
+                    data-testid="class-roster-footer-add-student"
+                    sx={{
+                      borderRadius: '8px',
+                      textTransform: 'none',
+                      fontWeight: 650,
+                      fontSize: '0.85rem',
+                    }}
+                  >
+                    Schüler/in hinzufügen
+                  </Button>
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    startIcon={<GroupAddIcon />}
+                    onClick={handleOpenBulkAdd}
+                    sx={{
+                      borderRadius: '8px',
+                      textTransform: 'none',
+                      fontWeight: 650,
+                      fontSize: '0.85rem',
+                    }}
+                  >
+                    Mehrere Schüler hinzufügen
+                  </Button>
+                </Stack>
+              )}
+              </>
             )}
           </CardContent>
         </Card>
@@ -1985,75 +2004,17 @@ export default function ClassDetailsPage() {
         </Dialog>
 
         {/* Add Student Dialog */}
-        <Dialog
+        <AddStudentDialog
           open={openAddStudent}
-          onClose={(_e, reason) => {
-            if (studentActionLoading || reason === 'backdropClick') return;
-            setOpenAddStudent(false);
-            setConfirmDuplicateStudent(false);
-          }}
-          maxWidth="xs"
-          fullWidth
-        >
-          <form onSubmit={handleAddStudent}>
-            <DialogTitle sx={{ fontWeight: 800, color: '#0f172a' }}>
-              Schüler/in einschreiben
-            </DialogTitle>
-            <DialogContent>
-              <Stack spacing={2} sx={{ mt: 1 }}>
-                {studentActionError && <Alert severity="error">{studentActionError}</Alert>}
-                {confirmDuplicateStudent && (
-                  <Alert severity="warning">{DUPLICATE_STUDENT_NAME_WARNING}</Alert>
-                )}
-                <TextField
-                  label="Name des Schülers / der Schülerin"
-                  placeholder="z.B. Max Mustermann"
-                  fullWidth
-                  variant="outlined"
-                  value={newStudentName}
-                  onChange={(e) => {
-                    setNewStudentName(e.target.value);
-                    if (confirmDuplicateStudent) setConfirmDuplicateStudent(false);
-                    if (studentActionError) setStudentActionError('');
-                  }}
-                  autoFocus
-                  sx={{ '& .MuiOutlinedInput-root': { borderRadius: '8px' } }}
-                />
-              </Stack>
-            </DialogContent>
-            <DialogActions sx={{ p: 2, pt: 0 }}>
-              <Button
-                onClick={() => {
-                  setOpenAddStudent(false);
-                  setConfirmDuplicateStudent(false);
-                }}
-                sx={{ textTransform: 'none', fontWeight: 650 }}
-              >
-                Abbrechen
-              </Button>
-              <Button
-                type="submit"
-                variant="contained"
-                color={confirmDuplicateStudent ? 'warning' : 'primary'}
-                disabled={studentActionLoading}
-                sx={{
-                  textTransform: 'none',
-                  fontWeight: 700,
-                  ...(confirmDuplicateStudent ? {} : { backgroundColor: '#1b77d1' }),
-                  borderRadius: '8px',
-                }}
-              >
-                {studentActionLoading ? (
-                  <CircularProgress size={20} />
-                ) : confirmDuplicateStudent ? (
-                  'Trotzdem hinzufügen'
-                ) : (
-                  'Einschreiben'
-                )}
-              </Button>
-            </DialogActions>
-          </form>
-        </Dialog>
+          onClose={() => setOpenAddStudent(false)}
+          onAddStudent={handleAddStudent}
+          existingStudents={students}
+          title="Schüler/in einschreiben"
+          inputLabel="Name des Schülers / der Schülerin"
+          inputPlaceholder="z.B. Max Mustermann"
+          submitLabel="Einschreiben"
+          continueSubmitLabel="Einschreiben & weiter"
+        />
 
         {/* Transfer Student Dialog */}
         <Dialog

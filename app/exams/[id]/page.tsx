@@ -69,6 +69,7 @@ import ExamMarkdownMathPreview from '@/components/ExamMarkdownMathPreview';
 import 'katex/dist/katex.min.css';
 import QrScannerDialog from '@/components/QrScannerDialog';
 import PdfBatchSplitDialog from '@/components/PdfBatchSplitDialog';
+import { AddStudentDialog } from '@/components/AddStudentDialog';
 import { isPdfFile, inspectPdfBytes, type PdfPageInfo } from '@/lib/pdf-batch';
 import {
   formatExamGradeExport,
@@ -77,9 +78,9 @@ import {
 } from '@/lib/school-systems';
 import {
   useDataCache,
+  invalidateCache,
   invalidateExams,
   invalidateSubmissions,
-  invalidateStudents,
 } from '@/lib/dataCache';
 import {
   GRADING_FORMULA_OPTIONS,
@@ -87,8 +88,6 @@ import {
   getSubjectSupportInfo,
   isSerializedDocumentPayload,
   parseSerializedDocumentPayload,
-  DUPLICATE_STUDENT_NAME_WARNING,
-  hasDuplicateStudentName,
   type GradingFormula,
   type GradeRounding,
 } from '@/lib/grading';
@@ -389,10 +388,6 @@ export default function ExamDetailsPage() {
 
   // Add Student Dialog State
   const [openAddStudent, setOpenAddStudent] = useState(false);
-  const [addStudentName, setAddStudentName] = useState('');
-  const [confirmDuplicateStudent, setConfirmDuplicateStudent] = useState(false);
-  const [addStudentLoading, setAddStudentLoading] = useState(false);
-  const [addStudentError, setAddStudentError] = useState('');
 
   // Batch / Multi-page PDF Upload State on Exam Detail Page
   const [examPdfSplitQueue, setExamPdfSplitQueue] = useState<
@@ -510,51 +505,42 @@ export default function ExamDetailsPage() {
     }
   };
 
-  const handleAddStudentSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = addStudentName.trim();
-    if (!trimmed) {
-      setAddStudentError('Bitte gib einen Schülernamen an.');
-      return;
-    }
+  const handleAddStudent = async (
+    trimmedName: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     if (!exam?.classId) {
-      setAddStudentError('Keine Klasse gefunden.');
-      return;
+      return { ok: false, error: 'Keine Klasse gefunden.' };
     }
-
-    if (hasDuplicateStudentName(roster, trimmed) && !confirmDuplicateStudent) {
-      setAddStudentError('');
-      setConfirmDuplicateStudent(true);
-      return;
-    }
-
-    setAddStudentLoading(true);
-    setAddStudentError('');
 
     try {
       const res = await fetch(`/api/classes/${exam.classId}/students`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed }),
+        body: JSON.stringify({ name: trimmedName }),
       });
       const data = await res.json();
       if (!res.ok) {
-        setAddStudentError(data.error || 'Schüler/in konnte nicht hinzugefügt werden.');
-        return;
+        return {
+          ok: false,
+          error: data.error || 'Schüler/in konnte nicht hinzugefügt werden.',
+        };
       }
 
-      invalidateStudents(data.student?.id, exam.classId);
-      invalidateExams(examId, exam.classId);
       await fetchData();
-      setOpenAddStudent(false);
-      setAddStudentName('');
-      setConfirmDuplicateStudent(false);
-    } catch (err) {
-      setAddStudentError(
-        err instanceof Error ? err.message : 'Schüler/in konnte nicht hinzugefügt werden.'
+      invalidateCache(
+        (key) =>
+          key === '/api/students' ||
+          key === '/api/classes' ||
+          key === `/api/classes/${exam.classId}` ||
+          key === '/api/exams'
       );
-    } finally {
-      setAddStudentLoading(false);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error ? err.message : 'Schüler/in konnte nicht hinzugefügt werden.',
+      };
     }
   };
 
@@ -2701,6 +2687,25 @@ export default function ExamDetailsPage() {
                     </Tooltip>
                   );
                 })()}
+                {exam?.classId && (
+                  <Button
+                    variant="contained"
+                    size="small"
+                    startIcon={<AddIcon />}
+                    disabled={isClassArchived}
+                    onClick={() => setOpenAddStudent(true)}
+                    data-testid="exam-roster-header-add-student"
+                    sx={{
+                      textTransform: 'none',
+                      fontWeight: 700,
+                      borderRadius: '8px',
+                      backgroundColor: '#1b77d1',
+                      '&:hover': { backgroundColor: '#1565c0' },
+                    }}
+                  >
+                    Schüler/in hinzufügen
+                  </Button>
+                )}
                 <FormControl size="small" sx={{ minWidth: 190 }}>
                   <InputLabel id="exam-grade-export-format-label">Export-Format</InputLabel>
                   <Select
@@ -2882,12 +2887,7 @@ export default function ExamDetailsPage() {
                         size="small"
                         startIcon={<AddIcon />}
                         disabled={isClassArchived}
-                        onClick={() => {
-                          setAddStudentError('');
-                          setAddStudentName('');
-                          setConfirmDuplicateStudent(false);
-                          setOpenAddStudent(true);
-                        }}
+                        onClick={() => setOpenAddStudent(true)}
                         sx={{
                           textTransform: 'none',
                           fontWeight: 700,
@@ -2919,6 +2919,7 @@ export default function ExamDetailsPage() {
                 </Stack>
               </Box>
             ) : (
+              <>
               <TableContainer
                 component={Box}
                 sx={{
@@ -3123,6 +3124,50 @@ export default function ExamDetailsPage() {
                   </TableBody>
                 </Table>
               </TableContainer>
+              {exam?.classId && (
+                <Stack
+                  direction="row"
+                  spacing={1.5}
+                  sx={{
+                    mt: 2,
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 1.5,
+                  }}
+                >
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    startIcon={<AddIcon />}
+                    disabled={isClassArchived}
+                    onClick={() => setOpenAddStudent(true)}
+                    data-testid="exam-roster-footer-add-student"
+                    sx={{
+                      textTransform: 'none',
+                      fontWeight: 700,
+                      borderRadius: '8px',
+                    }}
+                  >
+                    Schüler/in hinzufügen
+                  </Button>
+                  <Button
+                    variant="text"
+                    size="small"
+                    startIcon={<SchoolIcon />}
+                    component={Link}
+                    href={`/classes/${exam.classId}`}
+                    sx={{
+                      textTransform: 'none',
+                      fontWeight: 650,
+                      color: '#475569',
+                    }}
+                  >
+                    Klassenverwaltung öffnen
+                  </Button>
+                </Stack>
+              )}
+              </>
             )}
           </CardContent>
         </Card>
@@ -3351,83 +3396,23 @@ export default function ExamDetailsPage() {
         />
 
         {/* Add Student Dialog */}
-        <Dialog
+        <AddStudentDialog
           open={openAddStudent}
-          onClose={(_e, reason) => {
-            if (addStudentLoading || reason === 'backdropClick') return;
-            setOpenAddStudent(false);
-            setConfirmDuplicateStudent(false);
-          }}
-          maxWidth="xs"
-          fullWidth
-        >
-          <form onSubmit={handleAddStudentSubmit}>
-            <DialogTitle sx={{ fontWeight: 800, color: '#0f172a' }}>
-              Schüler/in hinzufügen
-            </DialogTitle>
-            <DialogContent>
-              <Stack spacing={2} sx={{ mt: 1 }}>
-                {addStudentError && <Alert severity="error">{addStudentError}</Alert>}
-                {confirmDuplicateStudent && (
-                  <Alert severity="warning">{DUPLICATE_STUDENT_NAME_WARNING}</Alert>
-                )}
-                <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                  Füge der Klasse <strong>{exam?.className}</strong> eine Schülerin oder einen
-                  Schüler hinzu.
-                </Typography>
-                <TextField
-                  label="Vor- und Nachname"
-                  placeholder="z. B. Sophie Meier"
-                  fullWidth
-                  variant="outlined"
-                  value={addStudentName}
-                  onChange={(e) => {
-                    setAddStudentName(e.target.value);
-                    if (confirmDuplicateStudent) setConfirmDuplicateStudent(false);
-                    if (addStudentError) setAddStudentError('');
-                  }}
-                  autoFocus
-                  required
-                  disabled={addStudentLoading}
-                  sx={{ '& .MuiOutlinedInput-root': { borderRadius: '8px' } }}
-                />
-              </Stack>
-            </DialogContent>
-            <DialogActions sx={{ p: 2, pt: 0 }}>
-              <Button
-                onClick={() => {
-                  setOpenAddStudent(false);
-                  setConfirmDuplicateStudent(false);
-                }}
-                disabled={addStudentLoading}
-                sx={{ textTransform: 'none', fontWeight: 650 }}
-              >
-                Abbrechen
-              </Button>
-              <Button
-                type="submit"
-                variant="contained"
-                color={confirmDuplicateStudent ? 'warning' : 'primary'}
-                disabled={addStudentLoading || !addStudentName.trim()}
-                startIcon={
-                  addStudentLoading ? <CircularProgress size={16} color="inherit" /> : <AddIcon />
-                }
-                sx={{
-                  textTransform: 'none',
-                  fontWeight: 700,
-                  ...(confirmDuplicateStudent ? {} : { backgroundColor: '#1b77d1' }),
-                  borderRadius: '8px',
-                }}
-              >
-                {addStudentLoading
-                  ? 'Wird hinzugefügt...'
-                  : confirmDuplicateStudent
-                    ? 'Trotzdem hinzufügen'
-                    : 'Hinzufügen'}
-              </Button>
-            </DialogActions>
-          </form>
-        </Dialog>
+          onClose={() => setOpenAddStudent(false)}
+          onAddStudent={handleAddStudent}
+          existingStudents={roster}
+          title="Schüler/in hinzufügen"
+          description={
+            <>
+              Füge der Klasse <strong>{exam?.className}</strong> eine Schülerin oder einen Schüler
+              hinzu.
+            </>
+          }
+          inputLabel="Vor- und Nachname"
+          inputPlaceholder="z. B. Sophie Meier"
+          submitLabel="Hinzufügen"
+          continueSubmitLabel="Hinzufügen & weiter"
+        />
       </Box>
     </DashboardLayout>
   );
