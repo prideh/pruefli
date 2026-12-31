@@ -22,7 +22,7 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
   });
 
   describe('openFeedbackPrintView', () => {
-    it('navigates in the current tab, prevents default event behavior, and never opens a popup or calls fallbackPrint', () => {
+    it('navigates in the current tab, prevents default and stops propagation, and never opens a popup or calls fallbackPrint', () => {
       const windowOpenSpy = vi.fn();
       vi.stubGlobal('window', { open: windowOpenSpy });
 
@@ -30,6 +30,7 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
       const fallbackNavigate = vi.fn();
       const fallbackPrint = vi.fn();
       const preventDefault = vi.fn();
+      const stopPropagation = vi.fn();
 
       const result = openFeedbackPrintView({
         examId: 'exam-123',
@@ -37,7 +38,7 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
         navigate,
         fallbackNavigate,
         fallbackPrint,
-        event: { preventDefault },
+        event: { preventDefault, stopPropagation },
       });
 
       expect(result).toEqual({
@@ -45,6 +46,7 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
         href: '/exams/exam-123/print?submissionId=sub-456',
       });
       expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
       expect(navigate).toHaveBeenCalledTimes(1);
       expect(navigate).toHaveBeenCalledWith('/exams/exam-123/print?submissionId=sub-456');
       expect(fallbackNavigate).not.toHaveBeenCalled();
@@ -186,8 +188,8 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
     });
   });
 
-  describe('Wiring on /correct/[id]/page.tsx', () => {
-    it('wires "Feedback drucken" button exclusively through openFeedbackPrintView with no window.open', () => {
+  describe('Wiring and full click-path audit on /correct/[id] -> /exams/[id]/print', () => {
+    it('wires "Feedback drucken" with prefetch, single-flight guard, lazy QrScannerDialog, and zero window.open/target=_blank', () => {
       const correctPageSource = fs.readFileSync(
         path.resolve(__dirname, '../../app/correct/[id]/page.tsx'),
         'utf-8'
@@ -199,10 +201,52 @@ describe('Issue #144: Deterministic "Feedback drucken" handler on /correct/[id]'
         'fallbackNavigate: (href) => window.location.assign(href)'
       );
       expect(correctPageSource).toContain('fallbackPrint: () => window.print()');
+      expect(correctPageSource).toContain('router.prefetch(feedbackPrintHref)');
+      expect(correctPageSource).toContain('printNavigationInFlightRef');
+      expect(correctPageSource).toContain("dynamic(() => import('@/components/QrScannerDialog')");
+      expect(correctPageSource).toContain('{qrOpen && (');
       expect(correctPageSource).toContain('type="button"');
       expect(correctPageSource).not.toContain('window.open');
       expect(correctPageSource).not.toContain('target="_blank"');
       expect(correctPageSource).not.toContain('ß');
+    });
+
+    it('contains zero window.open, target="_blank", or popup-creating form/base tags anywhere in the click path', () => {
+      const clickPathFiles = [
+        '../../app/layout.tsx',
+        '../../lib/ThemeRegistry.tsx',
+        '../../app/correct/layout.tsx',
+        '../../app/correct/[id]/page.tsx',
+        '../../app/exams/layout.tsx',
+        '../../app/exams/[id]/print/page.tsx',
+        '../../components/ExamPrintFeedbackContent.tsx',
+        '../../components/EmailVerificationAiBanner.tsx',
+        '../../lib/ux-polish.ts',
+      ];
+
+      for (const relPath of clickPathFiles) {
+        const source = fs.readFileSync(path.resolve(__dirname, relPath), 'utf-8');
+        // Strip block and line comments so docstrings explaining the invariant do not trigger false matches
+        const executableSource = source
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/(^|\s)\/\/.*$/gm, '');
+
+        expect(executableSource, `${relPath} must not call window.open`).not.toMatch(
+          /\b(?:window|globalThis|self)\.open\s*\(/
+        );
+        expect(executableSource, `${relPath} must not render target="_blank"`).not.toMatch(
+          /target\s*=\s*["']_blank["']/
+        );
+        expect(executableSource, `${relPath} must not render <base target=...>`).not.toMatch(
+          /<base\b[^>]*target=/i
+        );
+        expect(executableSource, `${relPath} must not render <form target=...>`).not.toMatch(
+          /<form\b[^>]*target=/i
+        );
+        expect(source, `${relPath} must follow Swiss German orthography (no Eszett)`).not.toContain(
+          'ß'
+        );
+      }
     });
   });
 });

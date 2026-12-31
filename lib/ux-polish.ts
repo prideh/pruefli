@@ -224,8 +224,8 @@ export interface OpenFeedbackPrintViewOptions {
   fallbackNavigate?: (href: string) => void;
   /** Fallback print action invoked only when no print view URL can be built (missing examId). */
   fallbackPrint?: () => void;
-  /** Optional UI event whose default action is prevented before navigation. */
-  event?: { preventDefault?: () => void };
+  /** Optional UI event whose default action and propagation are stopped before navigation. */
+  event?: { preventDefault?: () => void; stopPropagation?: () => void };
 }
 
 export type OpenFeedbackPrintViewResult =
@@ -247,6 +247,7 @@ export function openFeedbackPrintView(
   options: OpenFeedbackPrintViewOptions
 ): OpenFeedbackPrintViewResult {
   options.event?.preventDefault?.();
+  options.event?.stopPropagation?.();
 
   const resolvedSubmissionId = resolveSubmissionIdParam(
     options.submissionId,

@@ -2,6 +2,7 @@
 
 import * as React from 'react';
 import { useState, useEffect } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import Image from 'next/image';
 import { useParams, useRouter } from 'next/navigation';
@@ -41,7 +42,6 @@ import PushPinIcon from '@mui/icons-material/PushPin';
 import EmailVerificationAiBanner, {
   useTeacherSession,
 } from '@/components/EmailVerificationAiBanner';
-import QrScannerDialog from '@/components/QrScannerDialog';
 import { invalidateSubmissions } from '@/lib/dataCache';
 import {
   saveCorrectionDraft,
@@ -54,10 +54,18 @@ import {
   findNextUncertaintyTarget,
   buildSiblingNavigationHref,
 } from '@/lib/speed-grading';
-import { openFeedbackPrintView } from '@/lib/ux-polish';
+import {
+  buildFeedbackPrintHref,
+  openFeedbackPrintView,
+  resolveSubmissionIdParam,
+} from '@/lib/ux-polish';
 
 import { ExamCorrectionResult, CorrectedTask, CorrectedStep } from '../../../lib/gemini';
 import { calculateSwissGrade, parseStudentExamUrls } from '../../../lib/grading';
+
+const QrScannerDialog = dynamic(() => import('@/components/QrScannerDialog'), {
+  ssr: false,
+});
 
 interface SiblingSubmissionItem {
   id: string;
@@ -337,6 +345,31 @@ export default function CorrectWorkspace() {
       saveTimeoutRef.current = setTimeout(executeSave, 1000); // 1-second debounce
     }
   };
+
+  // Guard against duplicate in-flight clicks during a cold transition to the print view
+  const printNavigationInFlightRef = React.useRef<boolean>(false);
+
+  const feedbackPrintHref = data?.examId
+    ? buildFeedbackPrintHref(data.examId, resolveSubmissionIdParam(id, data.id))
+    : null;
+
+  useEffect(() => {
+    printNavigationInFlightRef.current = false;
+    const handlePageShow = () => {
+      printNavigationInFlightRef.current = false;
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      printNavigationInFlightRef.current = false;
+      window.removeEventListener('pageshow', handlePageShow);
+    };
+  }, [id, feedbackPrintHref]);
+
+  // Warm the /exams/[id]/print route on fresh page load so the first click transitions cleanly
+  useEffect(() => {
+    if (!feedbackPrintHref) return;
+    router.prefetch(feedbackPrintHref);
+  }, [feedbackPrintHref, router]);
 
   // Clean up timeout on unmount
   useEffect(() => {
@@ -1314,15 +1347,29 @@ export default function CorrectWorkspace() {
             <Button
               type="button"
               onClick={(event) => {
-                openFeedbackPrintView({
-                  examId: data.examId,
-                  submissionId: id,
-                  fallbackSubmissionId: data.id,
-                  navigate: (href) => router.push(href),
-                  fallbackNavigate: (href) => window.location.assign(href),
-                  fallbackPrint: () => window.print(),
-                  event,
-                });
+                if (printNavigationInFlightRef.current) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  return;
+                }
+                printNavigationInFlightRef.current = true;
+                try {
+                  const result = openFeedbackPrintView({
+                    examId: data.examId,
+                    submissionId: id,
+                    fallbackSubmissionId: data.id,
+                    navigate: (href) => router.push(href),
+                    fallbackNavigate: (href) => window.location.assign(href),
+                    fallbackPrint: () => window.print(),
+                    event,
+                  });
+                  if (result.action !== 'navigate' && result.action !== 'fallback-navigate') {
+                    printNavigationInFlightRef.current = false;
+                  }
+                } catch (err) {
+                  printNavigationInFlightRef.current = false;
+                  throw err;
+                }
               }}
               className="glow-button"
               variant="contained"
@@ -2705,19 +2752,21 @@ export default function CorrectWorkspace() {
         </Box>
       </Box>
 
-      {/* QR Re-Scan / Page Append Dialog */}
-      <QrScannerDialog
-        open={qrOpen}
-        onClose={() => setQrOpen(false)}
-        targetMode="APPEND_SUBMISSION"
-        examId={data.examId}
-        examTitle={data.examTitle}
-        classId={data.classId || undefined}
-        className={data.className}
-        submissionId={String(id)}
-        studentName={data.schuelerName}
-        onRefreshSubmissions={loadSubmission}
-      />
+      {/* QR Re-Scan / Page Append Dialog (lazy-loaded only when opened) */}
+      {qrOpen && (
+        <QrScannerDialog
+          open={qrOpen}
+          onClose={() => setQrOpen(false)}
+          targetMode="APPEND_SUBMISSION"
+          examId={data.examId}
+          examTitle={data.examTitle}
+          classId={data.classId || undefined}
+          className={data.className}
+          submissionId={String(id)}
+          studentName={data.schuelerName}
+          onRefreshSubmissions={loadSubmission}
+        />
+      )}
 
       {/* Toast Notification */}
       <Snackbar
