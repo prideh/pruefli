@@ -24,6 +24,7 @@ import VisibilityOff from '@mui/icons-material/VisibilityOff';
 import EmailIcon from '@mui/icons-material/Email';
 import LockIcon from '@mui/icons-material/Lock';
 import { setCachedTeacher, resolveSafeReturnUrl } from '@/lib/sessionCache';
+import { parseAuthMeTeacher } from '@/lib/client-session';
 import SocialLoginButtons from '@/components/SocialLoginButtons';
 
 function getInitialLoginError(): string {
@@ -69,12 +70,25 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(getInitialLoginError);
 
-  // Proactively check if already logged in
+  // Proactively check if already logged in (skip auto-redirect if redirected here due to session failure)
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const reason = new URLSearchParams(window.location.search).get('reason');
+      if (reason === 'expired' || reason === 'revoked' || reason === 'session_error') {
+        return;
+      }
+    }
+
     const controller = new AbortController();
-    fetch('/api/auth/me', { signal: controller.signal })
-      .then((res) => {
-        if (res.ok) {
+    fetch('/api/auth/me', {
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (parseAuthMeTeacher(data)) {
           router.replace(getSafeReturnDestination());
         }
       })

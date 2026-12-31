@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { getSession } from '@/lib/session';
+import { getSession, invalidateOrphanedSession, clearSessionCookieOnResponse } from '@/lib/session';
 import { getEmailVerificationStatus } from '@/lib/email-verification';
 
 export async function GET(request: Request) {
   try {
-    const session = await getSession();
+    const session = await getSession(request?.headers?.get('cookie') ? { request } : undefined);
 
     if (!session) {
       return NextResponse.json(
@@ -25,10 +25,12 @@ export async function GET(request: Request) {
     });
 
     if (!teacher) {
-      return NextResponse.json(
+      await invalidateOrphanedSession(session);
+      const response = NextResponse.json(
         { authenticated: false, error: 'Benutzer existiert nicht mehr.' },
         { status: 401 }
       );
+      return clearSessionCookieOnResponse(response);
     }
 
     const verificationStatus = await getEmailVerificationStatus(teacher.id, {

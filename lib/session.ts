@@ -1,4 +1,5 @@
 import { cookies } from 'next/headers';
+import type { NextResponse } from 'next/server';
 import { createHash, randomUUID } from 'crypto';
 import { signJWT, verifyJWT } from './jwt';
 import { db } from './db';
@@ -186,6 +187,31 @@ export async function ensureSessionTables(): Promise<void> {
         revoked_before TIMESTAMP NOT NULL
       );
     `);
+    try {
+      await db.$executeRawUnsafe(`
+        DELETE FROM teacher_sessions ts
+        WHERE NOT EXISTS (
+          SELECT 1 FROM "Teacher" t WHERE t.id = ts.teacher_id
+        );
+      `);
+      await db.$executeRawUnsafe(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1
+            FROM pg_constraint
+            WHERE conname = 'teacher_sessions_teacher_id_fkey'
+          ) THEN
+            ALTER TABLE teacher_sessions
+              ADD CONSTRAINT teacher_sessions_teacher_id_fkey
+              FOREIGN KEY (teacher_id) REFERENCES "Teacher"(id)
+              ON DELETE CASCADE ON UPDATE CASCADE;
+          END IF;
+        END $$;
+      `);
+    } catch {
+      // Teacher table may not exist in isolated raw-SQL test environments
+    }
     state.tableInitialized = true;
   } catch {
     // Fallback to in-memory store if database raw SQL is unavailable
@@ -226,8 +252,18 @@ async function persistSessionToSql(record: SessionRecord): Promise<void> {
   }
 }
 
-async function fetchSessionFromSql(sessionId: string): Promise<SessionRecord | null> {
-  if (!shouldUseSqlPersistence()) return null;
+type SqlSessionLookup =
+  | {
+      status: 'found';
+      record: SessionRecord;
+      teacherExists: boolean;
+      teacherRevokedBefore: Date | null;
+    }
+  | { status: 'missing' }
+  | { status: 'unavailable' };
+
+async function fetchSessionFromSql(sessionId: string): Promise<SqlSessionLookup> {
+  if (!shouldUseSqlPersistence()) return { status: 'unavailable' };
   try {
     await ensureSessionTables();
     const rows = await db.$queryRawUnsafe<
@@ -242,28 +278,93 @@ async function fetchSessionFromSql(sessionId: string): Promise<SessionRecord | n
         user_agent: string | null;
         token_version: number;
         is_legacy_converted: boolean;
+        teacher_exists?: boolean | null;
+        teacher_revoked_before?: Date | string | null;
       }>
-    >(`SELECT * FROM teacher_sessions WHERE id = $1 LIMIT 1`, sessionId);
+    >(
+      `SELECT ts.*,
+              (t.id IS NOT NULL) AS teacher_exists,
+              r.revoked_before AS teacher_revoked_before
+       FROM teacher_sessions ts
+       LEFT JOIN "Teacher" t ON t.id = ts.teacher_id
+       LEFT JOIN teacher_session_revocations r ON r.teacher_id = ts.teacher_id
+       WHERE ts.id = $1
+       LIMIT 1`,
+      sessionId
+    );
 
-    if (Array.isArray(rows) && rows.length > 0) {
-      const row = rows[0];
-      const record: SessionRecord = {
-        id: row.id,
-        teacherId: row.teacher_id,
-        createdAt: new Date(row.created_at),
-        expiresAt: new Date(row.expires_at),
-        lastSeenAt: new Date(row.last_seen_at),
-        lastRenewedAt: new Date(row.last_renewed_at),
-        revokedAt: row.revoked_at ? new Date(row.revoked_at) : null,
-        userAgent: row.user_agent ?? null,
-        tokenVersion: Number(row.token_version || 1),
-        isLegacyConverted: Boolean(row.is_legacy_converted),
-      };
-      getGlobalState().sessions.set(record.id, record);
-      return record;
+    if (!Array.isArray(rows)) {
+      return { status: 'unavailable' };
     }
+
+    if (rows.length === 0) {
+      return { status: 'missing' };
+    }
+
+    const row = rows[0];
+    const record: SessionRecord = {
+      id: row.id,
+      teacherId: row.teacher_id,
+      createdAt: new Date(row.created_at),
+      expiresAt: new Date(row.expires_at),
+      lastSeenAt: new Date(row.last_seen_at),
+      lastRenewedAt: new Date(row.last_renewed_at),
+      revokedAt: row.revoked_at ? new Date(row.revoked_at) : null,
+      userAgent: row.user_agent ?? null,
+      tokenVersion: Number(row.token_version || 1),
+      isLegacyConverted: Boolean(row.is_legacy_converted),
+    };
+    const teacherExists = row.teacher_exists !== false;
+    const teacherRevokedBefore = row.teacher_revoked_before
+      ? new Date(row.teacher_revoked_before)
+      : null;
+
+    const state = getGlobalState();
+    if (teacherRevokedBefore) {
+      const existingRevokedBefore = state.teacherRevokedBefore.get(record.teacherId);
+      if (
+        !existingRevokedBefore ||
+        teacherRevokedBefore.getTime() > existingRevokedBefore.getTime()
+      ) {
+        state.teacherRevokedBefore.set(record.teacherId, teacherRevokedBefore);
+      }
+    }
+
+    if (teacherExists) {
+      state.sessions.set(record.id, record);
+    }
+
+    return {
+      status: 'found',
+      record,
+      teacherExists,
+      teacherRevokedBefore,
+    };
   } catch {
     // Ignore SQL lookup error and rely on in-memory state
+    return { status: 'unavailable' };
+  }
+}
+
+async function fetchTeacherRevokedBeforeFromSql(teacherId: string): Promise<Date | null> {
+  if (!shouldUseSqlPersistence()) return null;
+  try {
+    await ensureSessionTables();
+    const rows = await db.$queryRawUnsafe<Array<{ revoked_before: Date | string }>>(
+      `SELECT revoked_before FROM teacher_session_revocations WHERE teacher_id = $1 LIMIT 1`,
+      teacherId
+    );
+    if (Array.isArray(rows) && rows.length > 0 && rows[0]?.revoked_before) {
+      const revokedBefore = new Date(rows[0].revoked_before);
+      const state = getGlobalState();
+      const existing = state.teacherRevokedBefore.get(teacherId);
+      if (!existing || revokedBefore.getTime() > existing.getTime()) {
+        state.teacherRevokedBefore.set(teacherId, revokedBefore);
+      }
+      return revokedBefore;
+    }
+  } catch {
+    // Ignore SQL lookup error
   }
   return null;
 }
@@ -511,14 +612,22 @@ export async function createSession(
 }
 
 /**
- * Retrieves a session record by its ID from memory or PostgreSQL.
+ * Retrieves a session record by its ID from PostgreSQL (authoritative when SQL is available) or memory.
  */
 export async function getSessionRecordById(sessionId: string): Promise<SessionRecord | null> {
   if (!sessionId) return null;
   const state = getGlobalState();
-  const existing = state.sessions.get(sessionId);
-  if (existing) return existing;
-  return fetchSessionFromSql(sessionId);
+  if (shouldUseSqlPersistence()) {
+    const sqlLookup = await fetchSessionFromSql(sessionId);
+    if (sqlLookup.status === 'found') {
+      return sqlLookup.record;
+    }
+    if (sqlLookup.status === 'missing') {
+      state.sessions.delete(sessionId);
+      return null;
+    }
+  }
+  return state.sessions.get(sessionId) ?? null;
 }
 
 /**
@@ -530,7 +639,8 @@ export function getStoredSessionCount(): number {
 
 /**
  * Validates a session JWT against cryptographic signature, purpose isolation, server-side revocation,
- * inactivity timeout, absolute maximum lifetime, legacy token conversion, and throttled sliding renewal.
+ * deleted-teacher checks, inactivity timeout, absolute maximum lifetime, legacy token conversion,
+ * and throttled sliding renewal.
  */
 export async function verifySessionToken(
   token: string | undefined | null,
@@ -560,9 +670,28 @@ export async function verifySessionToken(
   let session: SessionRecord | null = null;
 
   if (payload.sessionId) {
-    // Modern session token: must exist in server-side store
-    session =
-      state.sessions.get(payload.sessionId) ?? (await fetchSessionFromSql(payload.sessionId));
+    // Modern session token: must exist in server-side store and belong to an existing teacher
+    if (shouldUseSqlPersistence()) {
+      const sqlLookup = await fetchSessionFromSql(payload.sessionId);
+      if (sqlLookup.status === 'found') {
+        if (!sqlLookup.teacherExists) {
+          await revokeSessionById(sqlLookup.record.id, now);
+          await revokeAllTeacherSessions(sqlLookup.record.teacherId, now);
+          state.sessions.delete(sqlLookup.record.id);
+          return null;
+        }
+        session = sqlLookup.record;
+      } else if (sqlLookup.status === 'missing') {
+        // Session row was removed from PostgreSQL (e.g. cascade-deleted with its teacher)
+        state.sessions.delete(payload.sessionId);
+        return null;
+      } else {
+        session = state.sessions.get(payload.sessionId) ?? null;
+      }
+    } else {
+      session = state.sessions.get(payload.sessionId) ?? null;
+    }
+
     if (!session || session.teacherId !== payload.userId) {
       return null;
     }
@@ -573,11 +702,25 @@ export async function verifySessionToken(
       return null;
     }
 
-    session = state.sessions.get(legacyId) ?? (await fetchSessionFromSql(legacyId));
+    const sqlLookup = await fetchSessionFromSql(legacyId);
+    if (sqlLookup.status === 'found') {
+      if (!sqlLookup.teacherExists) {
+        state.revokedLegacyIds.add(legacyId);
+        await revokeSessionById(legacyId, now);
+        await revokeAllTeacherSessions(sqlLookup.record.teacherId, now);
+        state.sessions.delete(legacyId);
+        return null;
+      }
+      session = sqlLookup.record;
+    } else {
+      session = state.sessions.get(legacyId) ?? null;
+    }
 
     if (!session) {
       const tokenIssuedAt = payload.iat ? new Date(payload.iat * 1000) : now;
-      const teacherRevokedBefore = state.teacherRevokedBefore.get(payload.userId);
+      const teacherRevokedBefore =
+        state.teacherRevokedBefore.get(payload.userId) ??
+        (await fetchTeacherRevokedBeforeFromSql(payload.userId));
       if (teacherRevokedBefore && tokenIssuedAt.getTime() <= teacherRevokedBefore.getTime()) {
         state.revokedLegacyIds.add(legacyId);
         return null;
@@ -612,14 +755,14 @@ export async function verifySessionToken(
     return null;
   }
 
-  // 2. Check teacher-wide revocation (e.g. password reset or logout-all)
+  // 2. Check teacher-wide revocation (e.g. password reset, logout-all, or deleted account)
   const teacherRevokedBefore = state.teacherRevokedBefore.get(session.teacherId);
   if (teacherRevokedBefore && session.createdAt.getTime() <= teacherRevokedBefore.getTime()) {
     session.revokedAt = teacherRevokedBefore;
     if (session.isLegacyConverted || session.id.startsWith('legacy_')) {
       state.revokedLegacyIds.add(session.id);
     }
-    await persistSessionToSql(session);
+    await revokeSessionById(session.id, teacherRevokedBefore);
     return null;
   }
 
@@ -780,6 +923,21 @@ export async function getSession(options?: {
 }
 
 /**
+ * Explicitly clears the session cookie on an outgoing NextResponse using matching security attributes.
+ */
+export function clearSessionCookieOnResponse(response: NextResponse): NextResponse {
+  response.cookies.set(SESSION_COOKIE_NAME, '', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    expires: new Date(0),
+    maxAge: 0,
+  });
+  return response;
+}
+
+/**
  * Explicitly revokes a single session by ID on the server.
  */
 export async function revokeSessionById(
@@ -792,15 +950,15 @@ export async function revokeSessionById(
     state.revokedLegacyIds.add(sessionId);
   }
 
-  const existing = state.sessions.get(sessionId) ?? (await fetchSessionFromSql(sessionId));
+  let revoked = false;
+  const existing = state.sessions.get(sessionId);
   if (existing) {
     existing.revokedAt = now;
     if (existing.isLegacyConverted || existing.id.startsWith('legacy_')) {
       state.revokedLegacyIds.add(existing.id);
     }
     state.sessions.set(sessionId, existing);
-    await persistSessionToSql(existing);
-    return true;
+    revoked = true;
   }
 
   if (shouldUseSqlPersistence()) {
@@ -811,13 +969,13 @@ export async function revokeSessionById(
         now,
         sessionId
       );
-      return true;
+      revoked = true;
     } catch {
       // Ignore SQL update error
     }
   }
 
-  return false;
+  return revoked;
 }
 
 /**
@@ -885,14 +1043,74 @@ export async function revokeAllTeacherSessions(
 }
 
 /**
+ * Deletes all server-side session rows for a teacher (e.g. during account deletion)
+ * and records revocation to invalidate any lingering legacy tokens.
+ */
+export async function deleteTeacherSessions(
+  teacherId: string,
+  now: Date = new Date()
+): Promise<number> {
+  if (!teacherId) return 0;
+  const state = getGlobalState();
+  state.teacherRevokedBefore.set(teacherId, now);
+
+  let deletedCount = 0;
+  for (const [id, session] of state.sessions.entries()) {
+    if (session.teacherId === teacherId) {
+      if (session.isLegacyConverted || id.startsWith('legacy_')) {
+        state.revokedLegacyIds.add(id);
+      }
+      state.sessions.delete(id);
+      deletedCount += 1;
+    }
+  }
+
+  if (shouldUseSqlPersistence()) {
+    try {
+      await ensureSessionTables();
+      await db.$executeRawUnsafe(`DELETE FROM teacher_sessions WHERE teacher_id = $1`, teacherId);
+      await db.$executeRawUnsafe(
+        `INSERT INTO teacher_session_revocations (teacher_id, revoked_before)
+         VALUES ($1, $2)
+         ON CONFLICT (teacher_id) DO UPDATE SET revoked_before = EXCLUDED.revoked_before`,
+        teacherId,
+        now
+      );
+    } catch {
+      // In-memory state remains authoritative fallback
+    }
+  }
+
+  return deletedCount;
+}
+
+/**
+ * Invalidates a session whose teacher no longer exists in the database:
+ * revokes the session row(s) server-side and deletes the cookie from the store.
+ */
+export async function invalidateOrphanedSession(
+  session: { userId: string; sessionId?: string },
+  now: Date = new Date()
+): Promise<void> {
+  if (session.sessionId) {
+    await revokeSessionById(session.sessionId, now);
+  }
+  if (session.userId) {
+    await revokeAllTeacherSessions(session.userId, now);
+  }
+  await deleteCookieSafe(SESSION_COOKIE_NAME);
+}
+
+/**
  * Revokes the current session server-side AND deletes the session cookie to log the teacher out.
  */
 export async function deleteSession(options?: {
   allSessions?: boolean;
   now?: Date;
+  request?: Request;
 }): Promise<void> {
   const now = options?.now ? new Date(options.now.getTime()) : new Date();
-  const sessionToken = await getCookieSafe(SESSION_COOKIE_NAME);
+  const sessionToken = await getCookieSafe(SESSION_COOKIE_NAME, options?.request);
 
   if (sessionToken) {
     const payload = await verifyJWT(sessionToken, now);

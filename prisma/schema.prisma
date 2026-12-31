@@ -11,13 +11,14 @@ datasource db {
 }
 
 model Teacher {
-  id           String   @id @default(uuid())
-  email        String   @unique
+  id           String           @id @default(uuid())
+  email        String           @unique
   passwordHash String
   name         String
   classes      Class[]
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  sessions     TeacherSession[]
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
 }
 
 model Class {
@@ -193,6 +194,7 @@ model CorrectionLog {
 model TeacherSession {
   id                String    @id
   teacherId         String    @map("teacher_id")
+  teacher           Teacher   @relation(fields: [teacherId], references: [id], onDelete: Cascade)
   createdAt         DateTime  @default(now()) @map("created_at")
   expiresAt         DateTime  @map("expires_at")
   lastSeenAt        DateTime  @default(now()) @map("last_seen_at")

@@ -3,6 +3,7 @@ import type { NextRequest } from 'next/server';
 import {
   SESSION_COOKIE_NAME,
   verifySessionToken,
+  clearSessionCookieOnResponse,
   isSafeReturnUrl,
   resolveSafeReturnUrl,
   type VerifiedSessionResult,
@@ -184,7 +185,7 @@ export async function proxy(request: NextRequest) {
       { status: 401 }
     );
     if (session) {
-      response.cookies.delete(SESSION_COOKIE_NAME);
+      clearSessionCookieOnResponse(response);
     }
     return applySecurityHeaders(response, pathname);
   }
@@ -211,8 +212,21 @@ export async function proxy(request: NextRequest) {
     const response = NextResponse.redirect(loginUrl);
     // Purge the old/invalid session cookie from the browser only if a cookie was actually present
     if (session) {
-      response.cookies.delete(SESSION_COOKIE_NAME);
+      clearSessionCookieOnResponse(response);
     }
+    return applySecurityHeaders(response, pathname);
+  }
+
+  // If the client explicitly landed on /login with a session recovery reason (e.g. expired/revoked/session_error),
+  // never bounce back to /dashboard — clear any lingering cookie and let /login render.
+  const loginReason = request.nextUrl.searchParams.get('reason');
+  const isLoginRecoveryReason =
+    pathname === '/login' &&
+    (loginReason === 'expired' || loginReason === 'revoked' || loginReason === 'session_error');
+
+  if (user && isLoginRecoveryReason) {
+    const response = NextResponse.next();
+    clearSessionCookieOnResponse(response);
     return applySecurityHeaders(response, pathname);
   }
 
@@ -230,7 +244,7 @@ export async function proxy(request: NextRequest) {
   // Purge the cookie if it is present but invalid/expired/revoked to prevent redirect loops or invalid token fetches
   if (!user && session) {
     const response = NextResponse.next();
-    response.cookies.delete(SESSION_COOKIE_NAME);
+    clearSessionCookieOnResponse(response);
     return applySecurityHeaders(response, pathname);
   }
 

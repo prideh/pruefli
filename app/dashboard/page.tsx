@@ -64,6 +64,10 @@ import PdfBatchSplitDialog from '@/components/PdfBatchSplitDialog';
 import { isPdfFile, inspectPdfBytes, type PdfPageInfo } from '@/lib/pdf-batch';
 import { getCachedTeacher, setCachedTeacher } from '@/lib/sessionCache';
 import {
+  fetchClientSession,
+  invalidateClientSessionAndRedirectToLogin,
+} from '@/lib/client-session';
+import {
   fetchWithCache,
   useDataCache,
   invalidateSubmissions,
@@ -748,38 +752,37 @@ export default function Dashboard() {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     const cached = getCachedTeacher();
 
     async function checkAuth() {
-      try {
-        const res = await fetch('/api/auth/me');
-        if (!res.ok) {
-          router.replace('/login');
-          return;
-        }
-        const data = await res.json();
-        if (active) {
-          setCachedTeacher({
-            ...data.teacher,
-            isEmailVerified: data.isEmailVerified,
-            emailVerificationRequired: data.emailVerificationRequired,
-            isGrandfathered: data.isGrandfathered,
-            liveSendingEnabled: data.liveSendingEnabled,
-            session: data.session ?? null,
-          });
-          setAuthChecking(false);
+      const result = await fetchClientSession({ signal: controller.signal });
+      if (!active) return;
 
-          if (!cached) {
-            try {
-              await Promise.all([fetchClasses(), fetchRecentSubmissions()]);
-            } finally {
-              setInitialDataLoading(false);
-            }
+      if (!result.ok) {
+        if (result.reason === 'aborted') return;
+        const currentPath =
+          typeof window !== 'undefined'
+            ? `${window.location.pathname}${window.location.search || ''}`
+            : '/dashboard';
+        await invalidateClientSessionAndRedirectToLogin({
+          router,
+          currentPath,
+        });
+        return;
+      }
+
+      setCachedTeacher(result.teacher);
+      setAuthChecking(false);
+
+      if (!cached) {
+        try {
+          await Promise.all([fetchClasses(), fetchRecentSubmissions()]);
+        } finally {
+          if (active) {
+            setInitialDataLoading(false);
           }
         }
-      } catch (err) {
-        console.error('Session verification failed:', err);
-        router.replace('/login');
       }
     }
 
@@ -788,15 +791,18 @@ export default function Dashboard() {
         try {
           await Promise.all([fetchClasses(), fetchRecentSubmissions()]);
         } finally {
-          setInitialDataLoading(false);
+          if (active) {
+            setInitialDataLoading(false);
+          }
         }
       });
     }
 
-    checkAuth();
+    void checkAuth();
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [router, fetchClasses, fetchRecentSubmissions]);
 

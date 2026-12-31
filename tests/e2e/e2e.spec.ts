@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { Pool } from 'pg';
 import { signEmailVerificationToken } from '@/lib/jwt';
 
 test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
@@ -428,5 +429,50 @@ test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
     await page.goto('/verify-email');
     await expect(page.getByText(/Bestätigung fehlgeschlagen/i)).toBeVisible();
     await expect(page.getByText(/Neuen Bestätigungs-Link anfordern/i)).toBeVisible();
+  });
+
+  test('4. Deleted Teacher Account cascades teacher_sessions deletion and redirects stale browser session on /dashboard to /login (#136)', async ({
+    page,
+  }) => {
+    const deleteEmail = `e2e.deleted.136.${Date.now()}@schule.ch`;
+    const registerRes = await page.request.post('/api/auth/register', {
+      data: {
+        name: 'Frau Stale Session',
+        email: deleteEmail,
+        password: teacherPassword,
+        confirmPassword: teacherPassword,
+      },
+    });
+    expect(registerRes.status()).toBe(200);
+    const registerJson = await registerRes.json();
+    const deletedTeacherId: string = registerJson.teacher.id;
+
+    await page.goto('/dashboard');
+    await expect(page).toHaveURL(/\/dashboard/);
+
+    const connectionString =
+      process.env.DATABASE_URL ||
+      'postgresql://postgres:postgres@localhost:5432/grade_ai?schema=public';
+    const pool = new Pool({ connectionString });
+    try {
+      const beforeRows = await pool.query('SELECT id FROM teacher_sessions WHERE teacher_id = $1', [
+        deletedTeacherId,
+      ]);
+      expect(beforeRows.rows.length).toBeGreaterThanOrEqual(1);
+
+      await pool.query('DELETE FROM "Teacher" WHERE id = $1', [deletedTeacherId]);
+
+      const afterRows = await pool.query('SELECT id FROM teacher_sessions WHERE teacher_id = $1', [
+        deletedTeacherId,
+      ]);
+      expect(afterRows.rows.length).toBe(0);
+    } finally {
+      await pool.end();
+    }
+
+    await page.goto('/dashboard');
+    await expect(page).toHaveURL(/\/login/, { timeout: 10000 });
+    await expect(page.getByText('Sitzung wird geladen...')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Anmelden/i })).toBeVisible();
   });
 });

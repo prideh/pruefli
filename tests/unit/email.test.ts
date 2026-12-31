@@ -30,10 +30,15 @@ vi.mock('@/lib/db', () => ({
   },
 }));
 
-vi.mock('@/lib/session', () => ({
-  getSession: mockGetSession,
-  createSession: mockCreateSession,
-}));
+vi.mock('@/lib/session', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/session')>();
+  return {
+    ...actual,
+    getSession: mockGetSession,
+    createSession: mockCreateSession,
+    invalidateOrphanedSession: vi.fn(),
+  };
+});
 
 import {
   renderOAuthLinkConfirmationEmail,

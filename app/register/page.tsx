@@ -25,6 +25,7 @@ import EmailIcon from '@mui/icons-material/Email';
 import LockIcon from '@mui/icons-material/Lock';
 import PersonIcon from '@mui/icons-material/Person';
 import { setCachedTeacher } from '@/lib/sessionCache';
+import { parseAuthMeTeacher } from '@/lib/client-session';
 import SocialLoginButtons from '@/components/SocialLoginButtons';
 
 export default function RegisterPage() {
@@ -44,9 +45,15 @@ export default function RegisterPage() {
   // Proactively check if already logged in
   useEffect(() => {
     const controller = new AbortController();
-    fetch('/api/auth/me', { signal: controller.signal })
-      .then((res) => {
-        if (res.ok) {
+    fetch('/api/auth/me', {
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (parseAuthMeTeacher(data)) {
           router.replace('/dashboard');
         }
       })

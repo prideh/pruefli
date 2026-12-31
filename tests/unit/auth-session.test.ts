@@ -20,9 +20,14 @@ import {
 import fs from 'fs';
 import path from 'path';
 
-vi.mock('@/lib/session', () => ({
-  getSession: vi.fn(),
-}));
+vi.mock('@/lib/session', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/session')>();
+  return {
+    ...actual,
+    getSession: vi.fn(),
+    invalidateOrphanedSession: vi.fn(),
+  };
+});
 
 vi.mock('@/lib/cache', () => ({
   serverCache: {
@@ -119,8 +124,9 @@ describe('Auth Session & /api/auth/me Reliability', () => {
       expect(setCookie).toBeNull();
     });
 
-    it('returns 401 when teacher is not found in database without deleting cookies', async () => {
-      vi.mocked(sessionModule.getSession).mockResolvedValue({ userId: 'teacher-deleted' });
+    it('returns 401, revokes the orphaned session, and clears the cookie when teacher is not found in database', async () => {
+      const orphanedSession = { userId: 'teacher-deleted', sessionId: 'sess_deleted_136' };
+      vi.mocked(sessionModule.getSession).mockResolvedValue(orphanedSession);
       vi.mocked(db.teacher.findUnique).mockResolvedValue(null);
 
       const res = await meGet(new Request('http://localhost/api/auth/me'));
@@ -130,8 +136,12 @@ describe('Auth Session & /api/auth/me Reliability', () => {
       expect(json.authenticated).toBe(false);
       expect(json.error).toBe('Benutzer existiert nicht mehr.');
 
+      expect(sessionModule.invalidateOrphanedSession).toHaveBeenCalledWith(orphanedSession);
+
       const setCookie = res.headers.get('set-cookie');
-      expect(setCookie).toBeNull();
+      expect(setCookie).not.toBeNull();
+      expect(setCookie).toContain('grade_ai_session=;');
+      expect(setCookie).toContain('Max-Age=0');
     });
 
     it('returns 200 with teacher data when session is valid and teacher exists', async () => {
