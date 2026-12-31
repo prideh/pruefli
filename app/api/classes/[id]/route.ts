@@ -21,6 +21,13 @@ import {
   formatClassDeletedCompletionMessage,
   isClassDeleteConfirmationValid,
 } from '@/lib/class-archive';
+import {
+  getArchivedStudentsMap,
+  deleteStudentArchives,
+  computeStudentDeletionImpact,
+  formatStudentDeletionConsequences,
+  type StudentSubmissionImpactInput,
+} from '@/lib/student-archive';
 
 // GET: Fetch class details, students roster, and class statistics
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -39,6 +46,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       class: unknown;
       stats: unknown;
       students: unknown;
+      archivedStudents: unknown;
       exams: unknown;
     }>(cacheKey);
     if (cached) {
@@ -52,8 +60,14 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         students: {
           include: {
             submissions: {
-              where: { status: 'COMPLETED' },
-              include: { exam: true },
+              include: {
+                exam: true,
+                _count: {
+                  select: {
+                    tasks: true,
+                  },
+                },
+              },
             },
           },
           orderBy: { name: 'asc' },
@@ -77,7 +91,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     }
 
     // 1. Calculate stats across all completed submissions for this class
-    const allCompletedSubmissions = schoolClass.students.flatMap((s) => s.submissions);
+    //    (Archived students' graded works remain included in class average and statistics by design)
+    const allCompletedSubmissions = schoolClass.students.flatMap((s) =>
+      s.submissions.filter((sub) => sub.status === 'COMPLETED')
+    );
     const totalSubmissions = allCompletedSubmissions.length;
 
     let averageGrade = 0;
@@ -121,22 +138,49 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       lowestGrade = 0;
     }
 
-    // 2. Format students roster with individual averages
-    const studentsRoster = schoolClass.students.map((student) => {
-      const completedSubmissions = student.submissions;
+    const studentIds = schoolClass.students.map((s) => s.id);
+    const [classSubjects, archivedAtDate, archivedStudentsMap] = await Promise.all([
+      getClassSavedSubjects(classId),
+      getClassArchivedAt(classId),
+      getArchivedStudentsMap(studentIds),
+    ]);
+
+    // 2. Format active and archived students rosters with individual averages and deletion impact
+    const allStudentsRoster = schoolClass.students.map((student) => {
+      const completedSubmissions = student.submissions.filter((sub) => sub.status === 'COMPLETED');
       let studentAvg = 0;
       if (completedSubmissions.length > 0) {
         const sum = completedSubmissions.reduce((a, b) => a + b.gradeRaw, 0);
         studentAvg = sum / completedSubmissions.length;
       }
 
+      const studentArchivedDate =
+        archivedStudentsMap.get(student.id) ||
+        ((student as { archivedAt?: Date | string | null }).archivedAt
+          ? new Date((student as { archivedAt?: Date | string }).archivedAt!)
+          : null);
+      const isStudentArchivedFlag = Boolean(studentArchivedDate);
+
+      const rawStudentImpact = computeStudentDeletionImpact(
+        student.submissions as unknown as StudentSubmissionImpactInput[]
+      );
+
       return {
         id: student.id,
         name: student.name,
         totalExamsCorrected: completedSubmissions.length,
         averageGrade: studentAvg > 0 ? studentAvg.toFixed(2) : 'N/A',
+        isArchived: isStudentArchivedFlag,
+        archivedAt: studentArchivedDate ? studentArchivedDate.toISOString() : null,
+        deletionImpact: {
+          ...rawStudentImpact,
+          summaryText: formatStudentDeletionConsequences(rawStudentImpact),
+        },
       };
     });
+
+    const studentsRoster = allStudentsRoster.filter((s) => !s.isArchived);
+    const archivedStudentsRoster = allStudentsRoster.filter((s) => s.isArchived);
 
     // 3. Format exams list with averages (only completed submissions assigned to a student)
     const examsList = schoolClass.exams.map((exam) => {
@@ -169,10 +213,6 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       gradeDistribution,
     };
 
-    const [classSubjects, archivedAtDate] = await Promise.all([
-      getClassSavedSubjects(classId),
-      getClassArchivedAt(classId),
-    ]);
     const isArchived =
       Boolean(archivedAtDate) ||
       Boolean((schoolClass as { archivedAt?: Date | string | null }).archivedAt);
@@ -210,12 +250,15 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         subjects: classSubjects,
         isArchived,
         archivedAt: resolvedArchivedAt ? resolvedArchivedAt.toISOString() : null,
+        activeStudentsCount: studentsRoster.length,
+        archivedStudentsCount: archivedStudentsRoster.length,
         deletionImpact,
       },
       deletionImpact,
       stats,
       subjectStats,
       students: studentsRoster,
+      archivedStudents: archivedStudentsRoster,
       exams: examsList,
     };
 
@@ -348,6 +391,9 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
         _count: {
           select: { students: true, exams: true },
         },
+        students: {
+          select: { id: true },
+        },
         exams: {
           select: {
             _count: {
@@ -409,6 +455,7 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
 
     const classWithCounts = schoolClass as {
       _count?: { students?: number; exams?: number };
+      students?: Array<{ id: string }>;
       exams?: Array<{ _count?: { submissions?: number } }>;
     };
     const deletedImpact = {
@@ -423,11 +470,18 @@ export async function DELETE(request: Request, { params }: { params: Promise<{ i
     // Schlaegt das Loeschen im Storage fehl, bricht der Vorgang ab und die DB-Referenzen bleiben erhalten.
     await deleteClassScanFiles(classId);
 
+    const classStudentIds = Array.isArray(classWithCounts.students)
+      ? classWithCounts.students.map((s) => s.id)
+      : [];
+
     await db.class.delete({
       where: { id: classId },
     });
     await deleteClassSubjects(classId);
     await deleteClassArchive(classId);
+    if (classStudentIds.length > 0) {
+      await deleteStudentArchives(classStudentIds);
+    }
 
     await invalidateClassCache(session.userId, classId);
     await invalidateLogsCache(session.userId);

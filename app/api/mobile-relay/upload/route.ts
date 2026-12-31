@@ -23,6 +23,7 @@ import {
 import { saveScannedRelayDocument } from '@/lib/relay-store';
 import { getStorageAdapter } from '@/lib/storage';
 import { invalidateExamCache, invalidateSubmissionCache, invalidateLogsCache } from '@/lib/cache';
+import { isStudentArchived, getArchivedStudentIds } from '@/lib/student-archive';
 import {
   computeGradingCacheKey,
   computeGradingHash,
@@ -658,10 +659,14 @@ export async function POST(request: Request) {
 
     const storedStudentExamUrl = savedUrls.length === 1 ? savedUrls[0] : JSON.stringify(savedUrls);
 
-    const targetStudentIdFromRequest =
+    const rawTargetStudentIdFromRequest =
       (explicitStudentId && explicitStudentId !== 'AUTO' ? explicitStudentId : null) ||
       payload.studentId ||
       null;
+    const targetStudentIdFromRequest =
+      rawTargetStudentIdFromRequest && (await isStudentArchived(rawTargetStudentIdFromRequest))
+        ? null
+        : rawTargetStudentIdFromRequest;
 
     const initialExam =
       (targetExamIdFromRequest
@@ -729,6 +734,11 @@ export async function POST(request: Request) {
           data: { status: 'PROCESSING' },
         });
 
+        const allExamStudentIds = approvedTeacherExams.flatMap((e) =>
+          e.class.students.map((s) => s.id)
+        );
+        const archivedStudentIds = await getArchivedStudentIds(allExamStudentIds);
+
         let activeExam = initialExam;
         let isExamMatchUncertain = false;
 
@@ -744,7 +754,9 @@ export async function POST(request: Request) {
               classId: e.classId,
               className: e.class.name,
               taskTitles: e.tasks.map((t) => `${t.taskId}: ${t.title}`),
-              studentNames: e.class.students.map((s) => s.name),
+              studentNames: e.class.students
+                .filter((s) => !archivedStudentIds.has(s.id))
+                .map((s) => s.name),
             }));
 
             const identification = await identifyExamAndStudentFromScan(
@@ -825,7 +837,9 @@ export async function POST(request: Request) {
           });
         }
 
-        const classStudents = activeExam.class.students;
+        const classStudents = activeExam.class.students.filter(
+          (s) => !archivedStudentIds.has(s.id)
+        );
         const extractedName = (result.schuelerName || '').trim();
 
         let finalMatchedStudentId: string | null = null;

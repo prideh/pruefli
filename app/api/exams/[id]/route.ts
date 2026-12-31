@@ -7,6 +7,7 @@ import { serverCache, CacheTags, invalidateExamCache, invalidateLogsCache } from
 import { parseExamMetadata, embedExamMetadata } from '@/lib/exam-meta';
 import { deleteExamScanFiles, StorageCleanupError } from '@/lib/storage-cleanup';
 import { isClassArchived } from '@/lib/class-archive';
+import { getArchivedStudentIds } from '@/lib/student-archive';
 import { recoverStaleProcessingSubmissions } from '@/lib/stale-submissions';
 
 // GET: Fetch exam details, statistics, and submissions tracking (all class students)
@@ -139,17 +140,28 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       (s) => !s.studentId && !s.targetStudentId && !s.suggestedStudentId
     );
 
-    const studentsWithoutDirectSub = exam.class.students.filter(
+    const archivedStudentIds = await getArchivedStudentIds(exam.class.students.map((s) => s.id));
+    const activeClassStudents = exam.class.students.filter((st) => !archivedStudentIds.has(st.id));
+
+    const studentsWithoutDirectSub = activeClassStudents.filter(
       (st) => getDirectStudentSubs(st.id).length === 0
     );
 
-    // 2. Track submission status for ALL class students (to identify who has NOT taken/completed the exam)
-    const submissionsTracker = exam.class.students.map((student) => {
+    // 2. Track submission status for active students plus archived students who already have work in this exam.
+    //    Archived students without any submission in this exam are excluded from the roster and upload actions.
+    const visibleRosterStudents = exam.class.students.filter(
+      (student) =>
+        !archivedStudentIds.has(student.id) || getDirectStudentSubs(student.id).length > 0
+    );
+
+    const submissionsTracker = visibleRosterStudents.map((student) => {
+      const studentIsArchived = archivedStudentIds.has(student.id);
       let studentSubs = getDirectStudentSubs(student.id);
       if (
+        !studentIsArchived &&
         studentSubs.length === 0 &&
         unassignedSubmissions.length > 0 &&
-        (exam.class.students.length === 1 || studentsWithoutDirectSub.length === 1)
+        (activeClassStudents.length === 1 || studentsWithoutDirectSub.length === 1)
       ) {
         studentSubs = unassignedSubmissions;
       }
@@ -163,6 +175,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       return {
         studentId: student.id,
         studentName: student.name,
+        isArchived: studentIsArchived,
         submissionId: existingSub?.id || null,
         status: existingSub ? existingSub.status : 'UNSTARTED', // COMPLETED, DRAFT, PROCESSING, PENDING, FAILED, UNSTARTED
         errorMessage:
@@ -194,8 +207,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
         const matchedStudentId = s.studentId || s.targetStudentId || s.suggestedStudentId || null;
         const matchedStudent = matchedStudentId
           ? exam.class.students.find((st) => st.id === matchedStudentId)
-          : exam.class.students.length === 1
-            ? exam.class.students[0]
+          : activeClassStudents.length === 1
+            ? activeClassStudents[0]
             : null;
         return {
           id: s.id,
@@ -215,7 +228,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       lowestGrade: lowestGrade > 0 ? lowestGrade.toFixed(1) : 'N/A',
       stdDev: stdDev > 0 ? stdDev.toFixed(2) : '0.00',
       totalCompleted,
-      totalStudents: exam.class.students.length,
+      totalStudents: submissionsTracker.length,
       gradeDistribution,
     };
 

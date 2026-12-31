@@ -5,6 +5,7 @@ import { requireVerifiedEmailForApi } from '@/lib/email-verification';
 import { signMobileRelayToken, verifyMobileRelayToken } from '@/lib/jwt';
 import { getScannedRelayDocumentAsync } from '@/lib/relay-store';
 import { resolveRelayOrigin } from '@/lib/relay-url';
+import { getArchivedStudentIds } from '@/lib/student-archive';
 import QRCode from 'qrcode';
 import crypto from 'crypto';
 
@@ -185,15 +186,21 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'Lehrperson nicht gefunden.' }, { status: 404 });
     }
 
+    const allStudentIds = exams.flatMap((e) => e.class.students.map((s) => s.id));
+    const archivedStudentIds = await getArchivedStudentIds(allStudentIds);
+
     const lockedExam = payload.examId
       ? exams.find((e) => e.id === payload.examId) || null
       : targetSubmission
         ? exams.find((e) => e.id === targetSubmission.examId) || null
         : null;
 
+    const effectiveLockedPayloadStudentId =
+      payload.studentId && !archivedStudentIds.has(payload.studentId) ? payload.studentId : null;
+
     let lockedStudentName: string | null = null;
-    if (payload.studentId && lockedExam) {
-      const st = lockedExam.class.students.find((s) => s.id === payload.studentId);
+    if (effectiveLockedPayloadStudentId && lockedExam) {
+      const st = lockedExam.class.students.find((s) => s.id === effectiveLockedPayloadStudentId);
       lockedStudentName = st?.name || null;
     } else if (targetSubmission?.student) {
       lockedStudentName = targetSubmission.student.name;
@@ -210,7 +217,7 @@ export async function GET(request: Request) {
       lockedExamId: lockedExam?.id || null,
       lockedExamTitle: lockedExam?.title || null,
       lockedClassName: lockedExam?.class.name || null,
-      lockedStudentId: payload.studentId || targetSubmission?.student?.id || null,
+      lockedStudentId: effectiveLockedPayloadStudentId || targetSubmission?.student?.id || null,
       lockedStudentName,
       lockedSubmissionId: payload.submissionId || null,
       scannedDocument: scannedDocument
@@ -228,7 +235,7 @@ export async function GET(request: Request) {
         subject: e.subject,
         classId: e.classId,
         className: e.class.name,
-        students: e.class.students,
+        students: e.class.students.filter((s) => !archivedStudentIds.has(s.id)),
       })),
       recentUploads: recentSubmissions.map((s) => {
         const uncertainStepsCount = s.tasks.reduce(

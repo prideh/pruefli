@@ -324,3 +324,18 @@ export function parseMaxPointsInput(value: string | number | null | undefined): 
 export function isValidMaxPointsInput(value: string | number | null | undefined): boolean {
   return parseMaxPointsInput(value) !== null;
 }
+
+/**
+ * Ensures the grading wizard student selection falls back to 'AUTO'
+ * ("Automatische Namenserkennung") whenever the previously selected student
+ * is no longer part of the class's active student list (e.g. archived or deleted).
+ */
+export function resolveWizardStudentSelection(
+  selectedStudentId: string | null | undefined,
+  activeStudents: ReadonlyArray<{ id: string }>
+): string {
+  if (!selectedStudentId || selectedStudentId === 'AUTO') {
+    return 'AUTO';
+  }
+  return activeStudents.some((s) => s.id === selectedStudentId) ? selectedStudentId : 'AUTO';
+}

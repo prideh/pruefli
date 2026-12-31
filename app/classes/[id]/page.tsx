@@ -65,6 +65,10 @@ import {
 } from '@/lib/dataCache';
 import { AddStudentDialog } from '@/components/AddStudentDialog';
 import {
+  StudentArchiveDialog,
+  StudentPermanentDeleteDialog,
+} from '@/components/StudentArchiveDialogs';
+import {
   resolveTeacherSubjects,
   computeClassSubjectBreakdown,
   getSubjectSupportInfo,
@@ -72,8 +76,11 @@ import {
   formatClassDeletionConsequences,
   isClassDeleteConfirmationValid,
   formatClassDeletedCompletionMessage,
+  isStudentDeleteConfirmationValid,
+  formatStudentDeletedCompletionMessage,
   type ClassSubjectStatItem,
   type ClassDeletionImpact,
+  type StudentDeletionImpact,
 } from '@/lib/grading';
 
 interface ClassData {
@@ -84,6 +91,8 @@ interface ClassData {
   subjects?: string[];
   isArchived?: boolean;
   archivedAt?: string | null;
+  activeStudentsCount?: number;
+  archivedStudentsCount?: number;
   deletionImpact?: ClassDeletionImpact;
 }
 
@@ -102,6 +111,9 @@ interface StudentRosterItem {
   name: string;
   totalExamsCorrected: number;
   averageGrade: string;
+  isArchived?: boolean;
+  archivedAt?: string | null;
+  deletionImpact?: StudentDeletionImpact & { summaryText?: string };
 }
 
 interface ExamRosterItem {
@@ -132,6 +144,7 @@ interface ClassDetailsApiResponse {
   stats: ClassStats;
   subjectStats?: ClassSubjectStatItem[];
   students: StudentRosterItem[];
+  archivedStudents?: StudentRosterItem[];
   exams: ExamRosterItem[];
 }
 
@@ -166,6 +179,10 @@ export default function ClassDetailsPage() {
   const classData = cachedDetails?.class || null;
   const stats = cachedDetails?.stats || null;
   const students = React.useMemo(() => cachedDetails?.students || [], [cachedDetails?.students]);
+  const archivedStudents = React.useMemo(
+    () => cachedDetails?.archivedStudents || [],
+    [cachedDetails?.archivedStudents]
+  );
   const exams = React.useMemo(() => cachedDetails?.exams || [], [cachedDetails?.exams]);
 
   const fetchSubjectsApi = React.useCallback(async () => {
@@ -212,6 +229,17 @@ export default function ClassDetailsPage() {
   }, []);
 
   // Dialogs States
+  const [studentRosterTab, setStudentRosterTab] = useState<'active' | 'archived'>('active');
+  const [studentNotice, setStudentNotice] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const msg = sessionStorage.getItem('pruefli_student_deleted_notice');
+      if (msg) {
+        sessionStorage.removeItem('pruefli_student_deleted_notice');
+        return msg;
+      }
+    }
+    return '';
+  });
   const [openAddStudent, setOpenAddStudent] = useState(false);
   const [studentActionLoading, setStudentActionLoading] = useState(false);
   const [studentActionError, setStudentActionError] = useState('');
@@ -220,7 +248,14 @@ export default function ClassDetailsPage() {
   const [selectedStudent, setSelectedStudent] = useState<StudentRosterItem | null>(null);
   const [targetClassId, setTargetClassId] = useState('');
 
+  const [openArchiveStudent, setOpenArchiveStudent] = useState(false);
+  const [unarchiveStudentLoadingId, setUnarchiveStudentLoadingId] = useState<string | null>(null);
+
   const [openDeleteStudent, setOpenDeleteStudent] = useState(false);
+  const [deleteStudentConfirmName, setDeleteStudentConfirmName] = useState('');
+  const [deleteStudentDataLossConfirmed, setDeleteStudentDataLossConfirmed] = useState(false);
+  const [deleteStudentLiveImpact, setDeleteStudentLiveImpact] =
+    useState<StudentDeletionImpact | null>(null);
   const [openDeleteClass, setOpenDeleteClass] = useState(false);
   const [deleteClassError, setDeleteClassError] = useState('');
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
@@ -231,6 +266,22 @@ export default function ClassDetailsPage() {
   const [editedClassSubjects, setEditedClassSubjects] = useState<string[]>([]);
   const [editClassError, setEditClassError] = useState('');
   const isArchived = Boolean(classData?.isArchived);
+
+  const effectiveStudentDeleteImpact: StudentDeletionImpact = React.useMemo(() => {
+    if (deleteStudentLiveImpact) return deleteStudentLiveImpact;
+    if (selectedStudent?.deletionImpact) {
+      return {
+        submissionsCount: selectedStudent.deletionImpact.submissionsCount ?? 0,
+        taskCorrectionsCount: selectedStudent.deletionImpact.taskCorrectionsCount ?? 0,
+        scanFilesCount: selectedStudent.deletionImpact.scanFilesCount ?? 0,
+      };
+    }
+    return {
+      submissionsCount: selectedStudent?.totalExamsCorrected ?? 0,
+      taskCorrectionsCount: 0,
+      scanFilesCount: 0,
+    };
+  }, [deleteStudentLiveImpact, selectedStudent]);
 
   const deletionImpact: ClassDeletionImpact = React.useMemo(() => {
     const impactSource = cachedDetails?.deletionImpact || classData?.deletionImpact;
@@ -455,10 +506,7 @@ export default function ClassDetailsPage() {
 
       await fetchData(); // Refresh data
       invalidateCache(
-        (key) =>
-          key === '/api/students' ||
-          key === '/api/classes' ||
-          key.startsWith('/api/exams/')
+        (key) => key === '/api/students' || key === '/api/classes' || key.startsWith('/api/exams/')
       );
       return { ok: true };
     } catch (err) {
@@ -506,15 +554,151 @@ export default function ClassDetailsPage() {
     }
   };
 
-  // DELETE Student
+  const invalidateStudentRelatedCaches = (studentId?: string) => {
+    invalidateStudents(studentId, classId);
+    invalidateClasses(classId);
+    invalidateExams(undefined, classId);
+    invalidateSubmissions(undefined, undefined, classId, studentId);
+  };
+
+  // ARCHIVE Student (normal non-destructive action)
+  const handleOpenArchiveStudent = (student: StudentRosterItem) => {
+    setSelectedStudent(student);
+    setStudentActionError('');
+    setOpenArchiveStudent(true);
+  };
+
+  const handleArchiveStudent = async () => {
+    if (!selectedStudent) return;
+    setStudentActionLoading(true);
+    setStudentActionError('');
+    setStudentNotice('');
+
+    try {
+      const res = await fetch(`/api/students/${selectedStudent.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: true }),
+      });
+
+      if (!res.ok) {
+        const errorMsg = await getErrorMessage(res, 'Archivieren fehlgeschlagen.');
+        setStudentActionError(errorMsg);
+        return;
+      }
+
+      const archivedName = selectedStudent.name;
+      const archivedId = selectedStudent.id;
+      setOpenArchiveStudent(false);
+      setSelectedStudent(null);
+      invalidateStudentRelatedCaches(archivedId);
+      await fetchData();
+      setStudentNotice(
+        `„${archivedName}“ wurde archiviert. Bewertete Arbeiten bleiben im Klassenschnitt erhalten.`
+      );
+    } catch (err) {
+      setStudentActionError(err instanceof Error ? err.message : 'Fehler beim Archivieren.');
+    } finally {
+      setStudentActionLoading(false);
+    }
+  };
+
+  // UNARCHIVE Student (restore from archive back to active roster)
+  const handleUnarchiveStudent = async (student: StudentRosterItem) => {
+    setUnarchiveStudentLoadingId(student.id);
+    setStudentActionError('');
+    setStudentNotice('');
+
+    try {
+      const res = await fetch(`/api/students/${student.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      });
+
+      if (!res.ok) {
+        const errorMsg = await getErrorMessage(res, 'Wiederherstellen fehlgeschlagen.');
+        setStudentActionError(errorMsg);
+        return;
+      }
+
+      invalidateStudentRelatedCaches(student.id);
+      await fetchData();
+      setStudentNotice(
+        `„${student.name}“ wurde wiederhergestellt und ist wieder in der aktiven Klassenliste.`
+      );
+    } catch (err) {
+      setStudentActionError(err instanceof Error ? err.message : 'Fehler beim Wiederherstellen.');
+    } finally {
+      setUnarchiveStudentLoadingId(null);
+    }
+  };
+
+  // OPEN Protected Permanent Delete Dialog (only available in Archiviert section)
+  const handleOpenDeleteStudent = (student: StudentRosterItem) => {
+    setSelectedStudent(student);
+    setDeleteStudentConfirmName('');
+    setDeleteStudentDataLossConfirmed(false);
+    setStudentActionError('');
+    setDeleteStudentLiveImpact(
+      student.deletionImpact
+        ? {
+            submissionsCount: student.deletionImpact.submissionsCount ?? 0,
+            taskCorrectionsCount: student.deletionImpact.taskCorrectionsCount ?? 0,
+            scanFilesCount: student.deletionImpact.scanFilesCount ?? 0,
+          }
+        : {
+            submissionsCount: student.totalExamsCorrected ?? 0,
+            taskCorrectionsCount: 0,
+            scanFilesCount: 0,
+          }
+    );
+    setOpenDeleteStudent(true);
+    // Load fresh counts directly from the DB
+    fetch(`/api/students/${student.id}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.deletionImpact) {
+          setDeleteStudentLiveImpact({
+            submissionsCount: data.deletionImpact.submissionsCount ?? 0,
+            taskCorrectionsCount: data.deletionImpact.taskCorrectionsCount ?? 0,
+            scanFilesCount: data.deletionImpact.scanFilesCount ?? 0,
+          });
+        }
+      })
+      .catch(() => {});
+  };
+
+  // PERMANENT DELETE Student (only for archived students with exact name confirmation + checkbox if submissions > 0)
   const handleDeleteStudent = async () => {
     if (!selectedStudent) return;
+    if (!isStudentDeleteConfirmationValid(selectedStudent.name, deleteStudentConfirmName)) {
+      setStudentActionError(
+        `Bitte gib zur Bestätigung den exakten Namen „${selectedStudent.name}“ ein.`
+      );
+      return;
+    }
+    if (effectiveStudentDeleteImpact.submissionsCount > 0 && !deleteStudentDataLossConfirmed) {
+      setStudentActionError(
+        'Bitte bestätige ausdrücklich, dass die vorhandenen bewerteten Arbeiten gelöscht werden.'
+      );
+      return;
+    }
+
     setStudentActionLoading(true);
     setStudentActionError('');
 
     try {
       const res = await fetch(`/api/students/${selectedStudent.id}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirmName: deleteStudentConfirmName.trim(),
+          confirmDataLoss:
+            effectiveStudentDeleteImpact.submissionsCount > 0
+              ? deleteStudentDataLossConfirmed
+              : true,
+        }),
       });
 
       if (!res.ok) {
@@ -523,11 +707,19 @@ export default function ClassDetailsPage() {
         return;
       }
 
+      const resData = await res.json().catch(() => null);
+      const completionMsg =
+        resData?.message ||
+        formatStudentDeletedCompletionMessage(selectedStudent.name, effectiveStudentDeleteImpact);
+      const deletedId = selectedStudent.id;
       setOpenDeleteStudent(false);
       setSelectedStudent(null);
-      invalidateStudents(selectedStudent.id, classId);
-      invalidateSubmissions(undefined, undefined, classId, selectedStudent.id);
-      await fetchData(); // Refresh
+      setDeleteStudentConfirmName('');
+      setDeleteStudentDataLossConfirmed(false);
+      setDeleteStudentLiveImpact(null);
+      invalidateStudentRelatedCaches(deletedId);
+      await fetchData(); // Refresh counters and class average without reload
+      setStudentNotice(completionMsg);
     } catch (err) {
       setStudentActionError(err instanceof Error ? err.message : 'Fehler beim Löschen.');
     } finally {
@@ -720,6 +912,7 @@ export default function ClassDetailsPage() {
               </Stack>
               <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
                 Erstellt am {classData?.createdAt} • {students.length} Schüler/innen eingeschrieben
+                {archivedStudents.length > 0 ? ` • ${archivedStudents.length} archiviert` : ''}
                 {isArchived && classData?.archivedAt
                   ? ` • Archiviert am ${new Date(classData.archivedAt).toLocaleDateString('de-CH')}`
                   : ''}
@@ -1289,7 +1482,7 @@ export default function ClassDetailsPage() {
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
-                mb: 2.5,
+                mb: 2,
                 flexWrap: 'wrap',
                 gap: 2,
               }}
@@ -1335,13 +1528,278 @@ export default function ClassDetailsPage() {
               </Stack>
             </Box>
 
-            {students.length === 0 ? (
+            {/* Filter Tabs: Aktive Schueler/innen vs. Archiviert */}
+            <Stack
+              direction="row"
+              spacing={1}
+              sx={{
+                alignItems: 'center',
+                borderBottom: '1px solid #e2e8f0',
+                pb: 1.5,
+                mb: 2,
+                flexWrap: 'wrap',
+              }}
+            >
+              <Button
+                variant={studentRosterTab === 'active' ? 'contained' : 'text'}
+                size="small"
+                data-testid="class-students-tab-active"
+                onClick={() => setStudentRosterTab('active')}
+                sx={{
+                  borderRadius: '8px',
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  backgroundColor: studentRosterTab === 'active' ? '#0f172a' : 'transparent',
+                  color: studentRosterTab === 'active' ? '#ffffff' : '#475569',
+                  '&:hover': {
+                    backgroundColor: studentRosterTab === 'active' ? '#1e293b' : '#f1f5f9',
+                  },
+                }}
+              >
+                Aktive Schüler/innen ({students.length})
+              </Button>
+              <Button
+                variant={studentRosterTab === 'archived' ? 'contained' : 'text'}
+                size="small"
+                startIcon={<ArchiveIcon sx={{ fontSize: '1rem' }} />}
+                data-testid="class-students-tab-archived"
+                onClick={() => setStudentRosterTab('archived')}
+                sx={{
+                  borderRadius: '8px',
+                  textTransform: 'none',
+                  fontWeight: 700,
+                  backgroundColor: studentRosterTab === 'archived' ? '#0f172a' : 'transparent',
+                  color: studentRosterTab === 'archived' ? '#ffffff' : '#475569',
+                  '&:hover': {
+                    backgroundColor: studentRosterTab === 'archived' ? '#1e293b' : '#f1f5f9',
+                  },
+                }}
+              >
+                Archiviert ({archivedStudents.length})
+              </Button>
+            </Stack>
+
+            {studentNotice && (
+              <Alert
+                severity="success"
+                data-testid="student-action-success-alert"
+                onClose={() => setStudentNotice('')}
+                sx={{ mb: 2, borderRadius: '8px', fontWeight: 600 }}
+              >
+                {studentNotice}
+              </Alert>
+            )}
+
+            {studentActionError && !openArchiveStudent && !openDeleteStudent && !openTransfer && (
+              <Alert
+                severity="error"
+                onClose={() => setStudentActionError('')}
+                sx={{ mb: 2, borderRadius: '8px' }}
+              >
+                {studentActionError}
+              </Alert>
+            )}
+
+            {studentRosterTab === 'archived' ? (
+              archivedStudents.length === 0 ? (
+                <Box
+                  sx={{
+                    py: 4,
+                    px: 2,
+                    textAlign: 'center',
+                    borderRadius: '10px',
+                    border: '2px dashed #cbd5e1',
+                    backgroundColor: '#f8fafc',
+                  }}
+                >
+                  <ArchiveIcon sx={{ fontSize: '2.5rem', color: '#94a3b8', mb: 1 }} />
+                  <Typography
+                    variant="subtitle2"
+                    sx={{ fontWeight: 700, color: '#475569', mb: 0.5 }}
+                  >
+                    Keine archivierten Schüler/innen vorhanden
+                  </Typography>
+                  <Typography
+                    variant="body2"
+                    sx={{ color: 'text.secondary', maxWidth: '520px', mx: 'auto' }}
+                  >
+                    Archivierte Schüler/innen verschwinden aus der aktiven Klassenliste und der
+                    Korrektur-Zuordnung, behalten aber ihre bewerteten Arbeiten im Klassenschnitt.
+                    Hier können sie wiederhergestellt oder endgültig gelöscht werden.
+                  </Typography>
+                </Box>
+              ) : (
+                <TableContainer
+                  component={Box}
+                  data-testid="archived-students-table"
+                  sx={{ border: '1px solid #f1f5f9', borderRadius: '8px' }}
+                >
+                  <Table>
+                    <TableHead sx={{ backgroundColor: '#f8fafc' }}>
+                      <TableRow>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Name</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Bewertete Arbeiten</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Persönlicher Schnitt (Ø)</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold', textAlign: 'right' }}>
+                          Aktionen
+                        </TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {archivedStudents.map((student) => (
+                        <TableRow
+                          key={student.id}
+                          sx={{
+                            backgroundColor: '#f8fafc',
+                            '&:last-child td, &:last-child th': { border: 0 },
+                          }}
+                        >
+                          <TableCell sx={{ fontWeight: 600 }}>
+                            <Stack spacing={0.25}>
+                              <Stack
+                                direction="row"
+                                spacing={1}
+                                sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                              >
+                                <Link
+                                  href={`/students/${student.id}`}
+                                  style={{
+                                    textDecoration: 'none',
+                                    color: '#334155',
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  {student.name}
+                                </Link>
+                                <Chip
+                                  label="Archiviert"
+                                  size="small"
+                                  sx={{
+                                    height: '20px',
+                                    fontSize: '0.68rem',
+                                    fontWeight: 700,
+                                    backgroundColor: '#e2e8f0',
+                                    color: '#475569',
+                                    borderRadius: '4px',
+                                  }}
+                                />
+                              </Stack>
+                              {student.archivedAt && (
+                                <Typography variant="caption" sx={{ color: 'text.secondary' }}>
+                                  Archiviert am{' '}
+                                  {new Date(student.archivedAt).toLocaleDateString('de-CH')}
+                                </Typography>
+                              )}
+                            </Stack>
+                          </TableCell>
+                          <TableCell>{student.totalExamsCorrected} Arbeiten</TableCell>
+                          <TableCell>
+                            {student.averageGrade !== 'N/A' ? (
+                              <Chip
+                                label={student.averageGrade}
+                                size="small"
+                                sx={{
+                                  backgroundColor:
+                                    parseFloat(student.averageGrade) >= 4.0 ? '#dcfce7' : '#fee2e2',
+                                  color:
+                                    parseFloat(student.averageGrade) >= 4.0 ? '#15803d' : '#b91c1c',
+                                  fontWeight: 'bold',
+                                  borderRadius: '6px',
+                                }}
+                              />
+                            ) : (
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  color: 'text.secondary',
+                                  fontStyle: 'italic',
+                                  fontSize: '0.85rem',
+                                }}
+                              >
+                                Keine Noten
+                              </Typography>
+                            )}
+                          </TableCell>
+                          <TableCell sx={{ textAlign: 'right' }}>
+                            <Stack
+                              direction="row"
+                              spacing={1}
+                              sx={{ justifyContent: 'flex-end', flexWrap: 'wrap', gap: 0.75 }}
+                            >
+                              <Link
+                                href={`/students/${student.id}`}
+                                passHref
+                                style={{ textDecoration: 'none' }}
+                              >
+                                <Button
+                                  variant="text"
+                                  size="small"
+                                  sx={{ textTransform: 'none', fontWeight: 650 }}
+                                >
+                                  Profil öffnen
+                                </Button>
+                              </Link>
+                              {!isArchived && (
+                                <>
+                                  <Button
+                                    size="small"
+                                    variant="outlined"
+                                    startIcon={
+                                      unarchiveStudentLoadingId === student.id ? (
+                                        <CircularProgress size={14} color="inherit" />
+                                      ) : (
+                                        <UnarchiveIcon sx={{ fontSize: '1rem' }} />
+                                      )
+                                    }
+                                    disabled={unarchiveStudentLoadingId === student.id}
+                                    onClick={() => handleUnarchiveStudent(student)}
+                                    sx={{
+                                      textTransform: 'none',
+                                      fontWeight: 700,
+                                      borderRadius: '6px',
+                                      borderColor: '#cbd5e1',
+                                      color: '#0f172a',
+                                      '&:hover': {
+                                        backgroundColor: '#f1f5f9',
+                                        borderColor: '#94a3b8',
+                                      },
+                                    }}
+                                  >
+                                    Wiederherstellen
+                                  </Button>
+                                  <Button
+                                    size="small"
+                                    variant="outlined"
+                                    color="error"
+                                    startIcon={<DeleteIcon sx={{ fontSize: '1rem' }} />}
+                                    onClick={() => handleOpenDeleteStudent(student)}
+                                    sx={{
+                                      textTransform: 'none',
+                                      fontWeight: 700,
+                                      borderRadius: '6px',
+                                    }}
+                                  >
+                                    Endgültig löschen
+                                  </Button>
+                                </>
+                              )}
+                            </Stack>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+              )
+            ) : students.length === 0 ? (
               <Box sx={{ py: 4, textAlign: 'center' }}>
                 <Typography
                   variant="body2"
                   sx={{ color: 'text.secondary', fontStyle: 'italic', mb: 2 }}
                 >
-                  Bisher sind keine Schüler/innen eingeschrieben.
+                  {archivedStudents.length > 0
+                    ? 'Aktuell sind keine aktiven Schüler/innen eingeschrieben (archivierte Profile befinden sich im Tab „Archiviert“).'
+                    : 'Bisher sind keine Schüler/innen eingeschrieben.'}
                 </Typography>
                 {!isArchived && (
                   <Stack direction="row" spacing={1.5} sx={{ justifyContent: 'center' }}>
@@ -1371,147 +1829,168 @@ export default function ClassDetailsPage() {
               </Box>
             ) : (
               <>
-              <TableContainer
-                component={Box}
-                sx={{ border: '1px solid #f1f5f9', borderRadius: '8px' }}
-              >
-                <Table>
-                  <TableHead sx={{ backgroundColor: '#f8fafc' }}>
-                    <TableRow>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Name</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Bewertete Arbeiten</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Persönlicher Schnitt (Ø)</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold', textAlign: 'right' }}>
-                        Aktionen
-                      </TableCell>
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {students.map((student) => (
-                      <TableRow
-                        key={student.id}
-                        sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
-                      >
-                        <TableCell sx={{ fontWeight: 600 }}>
-                          <Link
-                            href={`/students/${student.id}`}
-                            style={{ textDecoration: 'none', color: '#1b77d1', fontWeight: 700 }}
-                          >
-                            {student.name}
-                          </Link>
-                        </TableCell>
-                        <TableCell>{student.totalExamsCorrected} Arbeiten</TableCell>
-                        <TableCell>
-                          {student.averageGrade !== 'N/A' ? (
-                            <Chip
-                              label={student.averageGrade}
-                              size="small"
-                              sx={{
-                                backgroundColor:
-                                  parseFloat(student.averageGrade) >= 4.0 ? '#dcfce7' : '#fee2e2',
-                                color:
-                                  parseFloat(student.averageGrade) >= 4.0 ? '#15803d' : '#b91c1c',
-                                fontWeight: 'bold',
-                                borderRadius: '6px',
-                              }}
-                            />
-                          ) : (
-                            <Typography
-                              variant="body2"
-                              sx={{
-                                color: 'text.secondary',
-                                fontStyle: 'italic',
-                                fontSize: '0.85rem',
-                              }}
-                            >
-                              Keine Noten
-                            </Typography>
-                          )}
-                        </TableCell>
-                        <TableCell sx={{ textAlign: 'right' }}>
-                          <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
-                            <Link
-                              href={`/students/${student.id}`}
-                              passHref
-                              style={{ textDecoration: 'none' }}
-                            >
-                              <Button
-                                variant="text"
-                                size="small"
-                                sx={{ textTransform: 'none', fontWeight: 650 }}
-                              >
-                                Profil öffnen
-                              </Button>
-                            </Link>
-                            {!isArchived && (
-                              <>
-                                <IconButton
-                                  size="small"
-                                  color="primary"
-                                  onClick={() => {
-                                    setSelectedStudent(student);
-                                    setTargetClassId(classId);
-                                    setOpenTransfer(true);
-                                  }}
-                                >
-                                  <SwapHorizIcon />
-                                </IconButton>
-                                <IconButton
-                                  size="small"
-                                  color="error"
-                                  onClick={() => {
-                                    setSelectedStudent(student);
-                                    setOpenDeleteStudent(true);
-                                  }}
-                                >
-                                  <DeleteIcon />
-                                </IconButton>
-                              </>
-                            )}
-                          </Stack>
+                <TableContainer
+                  component={Box}
+                  data-testid="active-students-table"
+                  sx={{ border: '1px solid #f1f5f9', borderRadius: '8px' }}
+                >
+                  <Table>
+                    <TableHead sx={{ backgroundColor: '#f8fafc' }}>
+                      <TableRow>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Name</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Bewertete Arbeiten</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Persönlicher Schnitt (Ø)</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold', textAlign: 'right' }}>
+                          Aktionen
                         </TableCell>
                       </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-              {!isArchived && (
-                <Stack
-                  direction="row"
-                  spacing={1}
-                  sx={{ mt: 2, flexWrap: 'wrap', gap: 1, alignItems: 'center' }}
-                >
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    startIcon={<AddIcon />}
-                    onClick={() => setOpenAddStudent(true)}
-                    data-testid="class-roster-footer-add-student"
-                    sx={{
-                      borderRadius: '8px',
-                      textTransform: 'none',
-                      fontWeight: 650,
-                      fontSize: '0.85rem',
-                    }}
+                    </TableHead>
+                    <TableBody>
+                      {students.map((student) => (
+                        <TableRow
+                          key={student.id}
+                          sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
+                        >
+                          <TableCell sx={{ fontWeight: 600 }}>
+                            <Link
+                              href={`/students/${student.id}`}
+                              style={{ textDecoration: 'none', color: '#1b77d1', fontWeight: 700 }}
+                            >
+                              {student.name}
+                            </Link>
+                          </TableCell>
+                          <TableCell>{student.totalExamsCorrected} Arbeiten</TableCell>
+                          <TableCell>
+                            {student.averageGrade !== 'N/A' ? (
+                              <Chip
+                                label={student.averageGrade}
+                                size="small"
+                                sx={{
+                                  backgroundColor:
+                                    parseFloat(student.averageGrade) >= 4.0 ? '#dcfce7' : '#fee2e2',
+                                  color:
+                                    parseFloat(student.averageGrade) >= 4.0 ? '#15803d' : '#b91c1c',
+                                  fontWeight: 'bold',
+                                  borderRadius: '6px',
+                                }}
+                              />
+                            ) : (
+                              <Typography
+                                variant="body2"
+                                sx={{
+                                  color: 'text.secondary',
+                                  fontStyle: 'italic',
+                                  fontSize: '0.85rem',
+                                }}
+                              >
+                                Keine Noten
+                              </Typography>
+                            )}
+                          </TableCell>
+                          <TableCell sx={{ textAlign: 'right' }}>
+                            <Stack
+                              direction="row"
+                              spacing={1}
+                              sx={{
+                                justifyContent: 'flex-end',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <Link
+                                href={`/students/${student.id}`}
+                                passHref
+                                style={{ textDecoration: 'none' }}
+                              >
+                                <Button
+                                  variant="text"
+                                  size="small"
+                                  sx={{ textTransform: 'none', fontWeight: 650 }}
+                                >
+                                  Profil öffnen
+                                </Button>
+                              </Link>
+                              {!isArchived && (
+                                <>
+                                  <Tooltip title="In andere Klasse umteilen">
+                                    <IconButton
+                                      size="small"
+                                      color="primary"
+                                      aria-label={`${student.name} umteilen`}
+                                      onClick={() => {
+                                        setSelectedStudent(student);
+                                        setTargetClassId(classId);
+                                        setOpenTransfer(true);
+                                      }}
+                                    >
+                                      <SwapHorizIcon />
+                                    </IconButton>
+                                  </Tooltip>
+                                  <Button
+                                    size="small"
+                                    variant="outlined"
+                                    startIcon={<ArchiveIcon sx={{ fontSize: '1rem' }} />}
+                                    onClick={() => handleOpenArchiveStudent(student)}
+                                    sx={{
+                                      textTransform: 'none',
+                                      fontWeight: 650,
+                                      borderRadius: '6px',
+                                      color: '#334155',
+                                      borderColor: '#cbd5e1',
+                                      '&:hover': {
+                                        backgroundColor: '#f8fafc',
+                                        borderColor: '#94a3b8',
+                                      },
+                                    }}
+                                  >
+                                    Archivieren
+                                  </Button>
+                                </>
+                              )}
+                            </Stack>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+                {!isArchived && (
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ mt: 2, flexWrap: 'wrap', gap: 1, alignItems: 'center' }}
                   >
-                    Schüler/in hinzufügen
-                  </Button>
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    startIcon={<GroupAddIcon />}
-                    onClick={handleOpenBulkAdd}
-                    sx={{
-                      borderRadius: '8px',
-                      textTransform: 'none',
-                      fontWeight: 650,
-                      fontSize: '0.85rem',
-                    }}
-                  >
-                    Mehrere Schüler hinzufügen
-                  </Button>
-                </Stack>
-              )}
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<AddIcon />}
+                      onClick={() => setOpenAddStudent(true)}
+                      data-testid="class-roster-footer-add-student"
+                      sx={{
+                        borderRadius: '8px',
+                        textTransform: 'none',
+                        fontWeight: 650,
+                        fontSize: '0.85rem',
+                      }}
+                    >
+                      Schüler/in hinzufügen
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<GroupAddIcon />}
+                      onClick={handleOpenBulkAdd}
+                      sx={{
+                        borderRadius: '8px',
+                        textTransform: 'none',
+                        fontWeight: 650,
+                        fontSize: '0.85rem',
+                      }}
+                    >
+                      Mehrere Schüler hinzufügen
+                    </Button>
+                  </Stack>
+                )}
               </>
             )}
           </CardContent>
@@ -2091,50 +2570,51 @@ export default function ClassDetailsPage() {
           </DialogActions>
         </Dialog>
 
-        {/* Delete Student Dialog */}
-        <Dialog
-          open={openDeleteStudent}
-          onClose={(_e, reason) => {
-            if (studentActionLoading || reason === 'backdropClick') return;
-            setOpenDeleteStudent(false);
+        {/* Archive Student Dialog */}
+        <StudentArchiveDialog
+          open={openArchiveStudent}
+          studentName={selectedStudent?.name || ''}
+          loading={studentActionLoading}
+          error={studentActionError}
+          onClose={() => {
+            setOpenArchiveStudent(false);
+            setSelectedStudent(null);
+            setStudentActionError('');
           }}
-          maxWidth="xs"
-          fullWidth
-        >
-          <DialogTitle sx={{ fontWeight: 800, color: '#0f172a' }}>
-            Schüler/in austragen?
-          </DialogTitle>
-          <DialogContent>
-            <Stack spacing={1.5}>
-              {studentActionError && <Alert severity="error">{studentActionError}</Alert>}
-              <Typography variant="body2" sx={{ color: 'text.primary' }}>
-                Möchtest du <strong>{selectedStudent?.name}</strong> wirklich dauerhaft aus dieser
-                Klasse austragen?
-              </Typography>
-              <Typography variant="caption" sx={{ color: 'error.main', fontWeight: 600 }}>
-                Achtung: Dies löscht unwiderruflich all seine Prüfungen, KI-Rückmeldungen und
-                Korrekturergebnisse!
-              </Typography>
-            </Stack>
-          </DialogContent>
-          <DialogActions sx={{ p: 2, pt: 0 }}>
-            <Button
-              onClick={() => setOpenDeleteStudent(false)}
-              sx={{ textTransform: 'none', fontWeight: 650 }}
-            >
-              Abbrechen
-            </Button>
-            <Button
-              onClick={handleDeleteStudent}
-              variant="contained"
-              color="error"
-              disabled={studentActionLoading}
-              sx={{ textTransform: 'none', fontWeight: 700, borderRadius: '8px' }}
-            >
-              {studentActionLoading ? <CircularProgress size={20} /> : 'Austragen'}
-            </Button>
-          </DialogActions>
-        </Dialog>
+          onConfirm={() => {
+            void handleArchiveStudent();
+          }}
+        />
+
+        {/* Protected Permanent Delete Student Dialog (Archiviert only) */}
+        <StudentPermanentDeleteDialog
+          open={openDeleteStudent}
+          studentName={selectedStudent?.name || ''}
+          impact={effectiveStudentDeleteImpact}
+          confirmName={deleteStudentConfirmName}
+          onConfirmNameChange={(val) => {
+            setDeleteStudentConfirmName(val);
+            if (studentActionError) setStudentActionError('');
+          }}
+          dataLossConfirmed={deleteStudentDataLossConfirmed}
+          onDataLossConfirmedChange={(checked) => {
+            setDeleteStudentDataLossConfirmed(checked);
+            if (studentActionError) setStudentActionError('');
+          }}
+          loading={studentActionLoading}
+          error={studentActionError}
+          onClose={() => {
+            setOpenDeleteStudent(false);
+            setSelectedStudent(null);
+            setDeleteStudentConfirmName('');
+            setDeleteStudentDataLossConfirmed(false);
+            setDeleteStudentLiveImpact(null);
+            setStudentActionError('');
+          }}
+          onConfirm={() => {
+            void handleDeleteStudent();
+          }}
+        />
 
         {/* Archive Class Dialog */}
         <Dialog

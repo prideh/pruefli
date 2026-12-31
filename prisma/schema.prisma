@@ -243,6 +243,13 @@ model ClassArchive {
   @@map("class_archives")
 }
 
+model StudentArchive {
+  studentId  String   @id @map("student_id")
+  archivedAt DateTime @default(now()) @map("archived_at")
+
+  @@map("student_archives")
+}
+
 model TeacherSubjectPreference {
   teacherId    String   @id @map("teacher_id")
   subjectsJson String   @map("subjects_json")

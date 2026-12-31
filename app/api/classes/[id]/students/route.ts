@@ -4,6 +4,7 @@ import { getSession } from '@/lib/session';
 import { requireVerifiedEmailForApi } from '@/lib/email-verification';
 import { serverCache, CacheTags, invalidateStudentCache } from '@/lib/cache';
 import { isClassArchived } from '@/lib/class-archive';
+import { getArchivedStudentsMap } from '@/lib/student-archive';
 
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -17,7 +18,15 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     // Await params promise in Next.js 16
     const { id: classId } = await params;
 
-    const cacheKey = `teacher:${session.userId}:class:${classId}:students`;
+    const url = request?.url
+      ? new URL(request.url)
+      : new URL(`http://localhost/api/classes/${classId}/students`);
+    const statusParam = (url.searchParams.get('status') || 'active').toLowerCase();
+    const includeArchived =
+      url.searchParams.get('includeArchived') === 'true' || statusParam === 'all';
+    const filterMode = includeArchived ? 'all' : statusParam === 'archived' ? 'archived' : 'active';
+
+    const cacheKey = `teacher:${session.userId}:class:${classId}:students:${filterMode}`;
     const cached = await serverCache.get<{ students: unknown[] }>(cacheKey);
     if (cached) {
       return NextResponse.json(cached);
@@ -32,9 +41,29 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       return NextResponse.json({ error: 'Klasse nicht gefunden.' }, { status: 404 });
     }
 
-    const students = await db.student.findMany({
+    const rawStudents = await db.student.findMany({
       where: { classId },
       orderBy: { name: 'asc' },
+    });
+
+    const archivedMap = await getArchivedStudentsMap(rawStudents.map((s) => s.id));
+    const mappedStudents = rawStudents.map((s) => {
+      const archivedDate =
+        archivedMap.get(s.id) ||
+        ((s as { archivedAt?: Date | string | null }).archivedAt
+          ? new Date((s as { archivedAt?: Date | string }).archivedAt!)
+          : null);
+      return {
+        ...s,
+        isArchived: Boolean(archivedDate),
+        archivedAt: archivedDate ? archivedDate.toISOString() : null,
+      };
+    });
+
+    const students = mappedStudents.filter((s) => {
+      if (filterMode === 'all') return true;
+      if (filterMode === 'archived') return s.isArchived;
+      return !s.isArchived;
     });
 
     const responsePayload = { students };

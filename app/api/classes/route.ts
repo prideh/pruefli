@@ -10,6 +10,7 @@ import {
   getClassArchivedAt,
   formatClassDeletionConsequences,
 } from '@/lib/class-archive';
+import { getArchivedStudentIds } from '@/lib/student-archive';
 
 async function isSessionTeacherValid(userId: string): Promise<boolean> {
   const findUnique = (
@@ -71,6 +72,9 @@ export async function GET(request: Request) {
         _count: {
           select: { students: true, exams: true },
         },
+        students: {
+          select: { id: true },
+        },
         exams: {
           select: {
             _count: {
@@ -87,9 +91,17 @@ export async function GET(request: Request) {
     });
 
     const classIds = rawClasses.map((cls) => cls.id);
-    const [subjectsMap, archivedIds] = await Promise.all([
+    const allStudentIds = rawClasses.flatMap((cls) =>
+      Array.isArray((cls as { students?: Array<{ id: string }> }).students)
+        ? (cls as { students: Array<{ id: string }> }).students.map((s) => s.id)
+        : []
+    );
+    const [subjectsMap, archivedIds, archivedStudentIds] = await Promise.all([
       getMultipleClassesSavedSubjects(classIds),
       getArchivedClassIds(classIds),
+      allStudentIds.length > 0
+        ? getArchivedStudentIds(allStudentIds)
+        : Promise.resolve(new Set<string>()),
     ]);
 
     const mappedClasses = await Promise.all(
@@ -119,6 +131,13 @@ export async function GET(request: Request) {
               : null)
           : null;
 
+        const clsStudents = (cls as { students?: Array<{ id: string }> }).students;
+        const totalStudentsCount = cls._count.students;
+        const activeStudentsCount = Array.isArray(clsStudents)
+          ? clsStudents.filter((s) => !archivedStudentIds.has(s.id)).length
+          : totalStudentsCount;
+        const archivedStudentsCount = Math.max(0, totalStudentsCount - activeStudentsCount);
+
         return {
           id: cls.id,
           name: cls.name,
@@ -126,15 +145,16 @@ export async function GET(request: Request) {
           createdAt: cls.createdAt,
           isArchived,
           archivedAt: archivedAtDate ? archivedAtDate.toISOString() : null,
-          _count: { students: cls._count.students },
+          _count: { students: activeStudentsCount },
+          archivedStudentsCount,
           totalExams: cls._count.exams,
           totalSubmissions,
           deletionImpact: {
-            studentsCount: cls._count.students,
+            studentsCount: totalStudentsCount,
             examsCount: cls._count.exams,
             submissionsCount: totalSubmissions,
             summaryText: formatClassDeletionConsequences({
-              studentsCount: cls._count.students,
+              studentsCount: totalStudentsCount,
               examsCount: cls._count.exams,
               submissionsCount: totalSubmissions,
             }),

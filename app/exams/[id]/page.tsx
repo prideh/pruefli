@@ -136,6 +136,7 @@ interface ExamStats {
 interface ExamRosterStudent {
   studentId: string;
   studentName: string;
+  isArchived?: boolean;
   status: 'COMPLETED' | 'DRAFT' | 'PROCESSING' | 'PENDING' | 'FAILED' | 'UNSTARTED';
   earnedPoints: number | string;
   grade: string;
@@ -538,8 +539,7 @@ export default function ExamDetailsPage() {
     } catch (err) {
       return {
         ok: false,
-        error:
-          err instanceof Error ? err.message : 'Schüler/in konnte nicht hinzugefügt werden.',
+        error: err instanceof Error ? err.message : 'Schüler/in konnte nicht hinzugefügt werden.',
       };
     }
   };
@@ -2920,153 +2920,195 @@ export default function ExamDetailsPage() {
               </Box>
             ) : (
               <>
-              <TableContainer
-                component={Box}
-                sx={{
-                  border: '1px solid #f1f5f9',
-                  borderRadius: '8px',
-                  overflowX: 'auto',
-                  maxWidth: '100%',
-                }}
-              >
-                <Table>
-                  <TableHead sx={{ backgroundColor: '#f8fafc' }}>
-                    <TableRow>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Schüler/in</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Status</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Punkte</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Note</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold' }}>Korrekturdatum</TableCell>
-                      <TableCell sx={{ fontWeight: 'bold', textAlign: 'right' }}>
-                        Korrektur-Aktion
-                      </TableCell>
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {roster.map((student) => {
-                      let statusLabel = 'Ungestartet';
-                      let statusColor: 'default' | 'success' | 'warning' | 'error' | 'info' =
-                        'default';
-                      if (student.status === 'COMPLETED') {
-                        statusLabel = 'Abgeschlossen';
-                        statusColor = 'success';
-                      } else if (student.status === 'DRAFT') {
-                        statusLabel = 'Entwurf';
-                        statusColor = 'warning';
-                      } else if (student.status === 'FAILED') {
-                        statusLabel =
-                          (student.failedAttemptsCount ?? 0) > 1
-                            ? `Fehlgeschlagen (${student.failedAttemptsCount}×) – erneut versuchen`
-                            : 'Fehlgeschlagen – erneut versuchen';
-                        statusColor = 'error';
-                      } else if (student.status === 'PROCESSING' || student.status === 'PENDING') {
-                        statusLabel = 'In Verarbeitung';
-                        statusColor = 'info';
-                      }
+                <TableContainer
+                  component={Box}
+                  sx={{
+                    border: '1px solid #f1f5f9',
+                    borderRadius: '8px',
+                    overflowX: 'auto',
+                    maxWidth: '100%',
+                  }}
+                >
+                  <Table>
+                    <TableHead sx={{ backgroundColor: '#f8fafc' }}>
+                      <TableRow>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Schüler/in</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Status</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Punkte</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Note</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold' }}>Korrekturdatum</TableCell>
+                        <TableCell sx={{ fontWeight: 'bold', textAlign: 'right' }}>
+                          Korrektur-Aktion
+                        </TableCell>
+                      </TableRow>
+                    </TableHead>
+                    <TableBody>
+                      {roster.map((student) => {
+                        let statusLabel = 'Ungestartet';
+                        let statusColor: 'default' | 'success' | 'warning' | 'error' | 'info' =
+                          'default';
+                        if (student.status === 'COMPLETED') {
+                          statusLabel = 'Abgeschlossen';
+                          statusColor = 'success';
+                        } else if (student.status === 'DRAFT') {
+                          statusLabel = 'Entwurf';
+                          statusColor = 'warning';
+                        } else if (student.status === 'FAILED') {
+                          statusLabel =
+                            (student.failedAttemptsCount ?? 0) > 1
+                              ? `Fehlgeschlagen (${student.failedAttemptsCount}×) – erneut versuchen`
+                              : 'Fehlgeschlagen – erneut versuchen';
+                          statusColor = 'error';
+                        } else if (
+                          student.status === 'PROCESSING' ||
+                          student.status === 'PENDING'
+                        ) {
+                          statusLabel = 'In Verarbeitung';
+                          statusColor = 'info';
+                        }
 
-                      return (
-                        <TableRow
-                          key={student.studentId}
-                          sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
-                        >
-                          <TableCell sx={{ fontWeight: 600 }}>
-                            <Link
-                              href={`/students/${student.studentId}`}
-                              style={{ textDecoration: 'none', color: '#1b77d1', fontWeight: 700 }}
-                            >
-                              {student.studentName}
-                            </Link>
-                          </TableCell>
-                          <TableCell>
-                            <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
-                              <Chip
-                                label={statusLabel}
-                                size="small"
-                                color={statusColor}
-                                variant={statusColor === 'default' ? 'outlined' : 'filled'}
-                                sx={{ fontWeight: 'bold' }}
-                              />
-                              {student.status === 'FAILED' && student.errorMessage && (
-                                <Typography
-                                  variant="caption"
-                                  sx={{
-                                    color: '#b91c1c',
-                                    fontWeight: 600,
-                                    display: 'block',
-                                    maxWidth: '340px',
-                                    lineHeight: 1.35,
+                        return (
+                          <TableRow
+                            key={student.studentId}
+                            sx={{ '&:last-child td, &:last-child th': { border: 0 } }}
+                          >
+                            <TableCell sx={{ fontWeight: 600 }}>
+                              <Stack
+                                direction="row"
+                                spacing={1}
+                                sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                              >
+                                <Link
+                                  href={`/students/${student.studentId}`}
+                                  style={{
+                                    textDecoration: 'none',
+                                    color: '#1b77d1',
+                                    fontWeight: 700,
                                   }}
                                 >
-                                  Fehlergrund: {student.errorMessage}
-                                </Typography>
-                              )}
-                            </Stack>
-                          </TableCell>
-                          <TableCell sx={{ fontWeight: 600 }}>
-                            {student.earnedPoints !== 'N/A'
-                              ? `${student.earnedPoints} / ${exam?.maxPoints}`
-                              : '—'}
-                          </TableCell>
-                          <TableCell>
-                            {student.status === 'COMPLETED' ? (
-                              <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-                                <Chip
-                                  label={student.grade}
-                                  size="small"
-                                  sx={{
-                                    backgroundColor:
-                                      parseFloat(student.grade) >= 4.0 ? '#1b77d1' : '#dc2626',
-                                    color: '#ffffff',
-                                    fontWeight: 'bold',
-                                    borderRadius: '6px',
-                                  }}
-                                />
-                                {(student.uncertainStepsCount ?? 0) > 0 && (
+                                  {student.studentName}
+                                </Link>
+                                {student.isArchived && (
                                   <Chip
-                                    label={`⚠ KI unsicher (${student.uncertainStepsCount})`}
+                                    label="Archiviert"
                                     size="small"
                                     sx={{
-                                      backgroundColor: '#fef3c7',
-                                      color: '#b45309',
-                                      border: '1px solid #f59e0b',
+                                      height: '20px',
+                                      fontSize: '0.68rem',
                                       fontWeight: 700,
-                                      borderRadius: '6px',
+                                      backgroundColor: '#e2e8f0',
+                                      color: '#475569',
+                                      borderRadius: '4px',
                                     }}
                                   />
                                 )}
                               </Stack>
-                            ) : (
-                              '—'
-                            )}
-                          </TableCell>
-                          <TableCell>{student.date}</TableCell>
-                          <TableCell sx={{ textAlign: 'right' }}>
-                            {student.status === 'FAILED' && student.submissionId ? (
-                              <Stack
-                                direction="row"
-                                spacing={1}
-                                sx={{ justifyContent: 'flex-end', flexWrap: 'wrap', gap: 1 }}
-                              >
-                                <Button
-                                  variant="contained"
-                                  color="error"
+                            </TableCell>
+                            <TableCell>
+                              <Stack spacing={0.5} sx={{ alignItems: 'flex-start' }}>
+                                <Chip
+                                  label={statusLabel}
                                   size="small"
-                                  disabled={
-                                    isUnverified ||
-                                    isClassArchived ||
-                                    retryingSubmissionId === student.submissionId
-                                  }
-                                  onClick={() => {
-                                    if (student.submissionId) {
-                                      void handleRetryFailedSubmission(student.submissionId);
-                                    }
-                                  }}
-                                  sx={{ textTransform: 'none', fontWeight: 700 }}
+                                  color={statusColor}
+                                  variant={statusColor === 'default' ? 'outlined' : 'filled'}
+                                  sx={{ fontWeight: 'bold' }}
+                                />
+                                {student.status === 'FAILED' && student.errorMessage && (
+                                  <Typography
+                                    variant="caption"
+                                    sx={{
+                                      color: '#b91c1c',
+                                      fontWeight: 600,
+                                      display: 'block',
+                                      maxWidth: '340px',
+                                      lineHeight: 1.35,
+                                    }}
+                                  >
+                                    Fehlergrund: {student.errorMessage}
+                                  </Typography>
+                                )}
+                              </Stack>
+                            </TableCell>
+                            <TableCell sx={{ fontWeight: 600 }}>
+                              {student.earnedPoints !== 'N/A'
+                                ? `${student.earnedPoints} / ${exam?.maxPoints}`
+                                : '—'}
+                            </TableCell>
+                            <TableCell>
+                              {student.status === 'COMPLETED' ? (
+                                <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+                                  <Chip
+                                    label={student.grade}
+                                    size="small"
+                                    sx={{
+                                      backgroundColor:
+                                        parseFloat(student.grade) >= 4.0 ? '#1b77d1' : '#dc2626',
+                                      color: '#ffffff',
+                                      fontWeight: 'bold',
+                                      borderRadius: '6px',
+                                    }}
+                                  />
+                                  {(student.uncertainStepsCount ?? 0) > 0 && (
+                                    <Chip
+                                      label={`⚠ KI unsicher (${student.uncertainStepsCount})`}
+                                      size="small"
+                                      sx={{
+                                        backgroundColor: '#fef3c7',
+                                        color: '#b45309',
+                                        border: '1px solid #f59e0b',
+                                        fontWeight: 700,
+                                        borderRadius: '6px',
+                                      }}
+                                    />
+                                  )}
+                                </Stack>
+                              ) : (
+                                '—'
+                              )}
+                            </TableCell>
+                            <TableCell>{student.date}</TableCell>
+                            <TableCell sx={{ textAlign: 'right' }}>
+                              {student.status === 'FAILED' && student.submissionId ? (
+                                <Stack
+                                  direction="row"
+                                  spacing={1}
+                                  sx={{ justifyContent: 'flex-end', flexWrap: 'wrap', gap: 1 }}
                                 >
-                                  {retryingSubmissionId === student.submissionId
-                                    ? 'Startet neu...'
-                                    : 'Erneut versuchen'}
-                                </Button>
+                                  <Button
+                                    variant="contained"
+                                    color="error"
+                                    size="small"
+                                    disabled={
+                                      isUnverified ||
+                                      isClassArchived ||
+                                      retryingSubmissionId === student.submissionId
+                                    }
+                                    onClick={() => {
+                                      if (student.submissionId) {
+                                        void handleRetryFailedSubmission(student.submissionId);
+                                      }
+                                    }}
+                                    sx={{ textTransform: 'none', fontWeight: 700 }}
+                                  >
+                                    {retryingSubmissionId === student.submissionId
+                                      ? 'Startet neu...'
+                                      : 'Erneut versuchen'}
+                                  </Button>
+                                  <Link
+                                    href={`/correct/${student.submissionId}`}
+                                    passHref
+                                    style={{ textDecoration: 'none' }}
+                                  >
+                                    <Button
+                                      variant="outlined"
+                                      size="small"
+                                      sx={{ textTransform: 'none', fontWeight: 600 }}
+                                    >
+                                      Fehlerdetails
+                                    </Button>
+                                  </Link>
+                                </Stack>
+                              ) : student.status !== 'UNSTARTED' ? (
                                 <Link
                                   href={`/correct/${student.submissionId}`}
                                   passHref
@@ -3077,96 +3119,81 @@ export default function ExamDetailsPage() {
                                     size="small"
                                     sx={{ textTransform: 'none', fontWeight: 600 }}
                                   >
-                                    Fehlerdetails
+                                    {isClassArchived ? 'Korrektur ansehen' : 'Korrektur bearbeiten'}
                                   </Button>
                                 </Link>
-                              </Stack>
-                            ) : student.status !== 'UNSTARTED' ? (
-                              <Link
-                                href={`/correct/${student.submissionId}`}
-                                passHref
-                                style={{ textDecoration: 'none' }}
-                              >
+                              ) : (
                                 <Button
-                                  variant="outlined"
+                                  variant="contained"
+                                  color="success"
                                   size="small"
-                                  sx={{ textTransform: 'none', fontWeight: 600 }}
+                                  startIcon={<PlayArrowIcon />}
+                                  disabled={
+                                    isUnverified || exam?.isApproved === false || isClassArchived
+                                  }
+                                  onClick={() => {
+                                    setQrTargetMode('SUBMISSION');
+                                    setQrStudent({
+                                      id: student.studentId,
+                                      name: student.studentName,
+                                    });
+                                    setQrOpen(true);
+                                  }}
+                                  sx={{ textTransform: 'none', fontWeight: 700 }}
                                 >
-                                  {isClassArchived ? 'Korrektur ansehen' : 'Korrektur bearbeiten'}
+                                  Arbeit einscannen (QR / Datei)
                                 </Button>
-                              </Link>
-                            ) : (
-                              <Button
-                                variant="contained"
-                                color="success"
-                                size="small"
-                                startIcon={<PlayArrowIcon />}
-                                disabled={
-                                  isUnverified || exam?.isApproved === false || isClassArchived
-                                }
-                                onClick={() => {
-                                  setQrTargetMode('SUBMISSION');
-                                  setQrStudent({
-                                    id: student.studentId,
-                                    name: student.studentName,
-                                  });
-                                  setQrOpen(true);
-                                }}
-                                sx={{ textTransform: 'none', fontWeight: 700 }}
-                              >
-                                Arbeit einscannen (QR / Datei)
-                              </Button>
-                            )}
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-              {exam?.classId && (
-                <Stack
-                  direction="row"
-                  spacing={1.5}
-                  sx={{
-                    mt: 2,
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    flexWrap: 'wrap',
-                    gap: 1.5,
-                  }}
-                >
-                  <Button
-                    variant="outlined"
-                    size="small"
-                    startIcon={<AddIcon />}
-                    disabled={isClassArchived}
-                    onClick={() => setOpenAddStudent(true)}
-                    data-testid="exam-roster-footer-add-student"
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </TableContainer>
+                {exam?.classId && (
+                  <Stack
+                    direction="row"
+                    spacing={1.5}
                     sx={{
-                      textTransform: 'none',
-                      fontWeight: 700,
-                      borderRadius: '8px',
+                      mt: 2,
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 1.5,
                     }}
                   >
-                    Schüler/in hinzufügen
-                  </Button>
-                  <Button
-                    variant="text"
-                    size="small"
-                    startIcon={<SchoolIcon />}
-                    component={Link}
-                    href={`/classes/${exam.classId}`}
-                    sx={{
-                      textTransform: 'none',
-                      fontWeight: 650,
-                      color: '#475569',
-                    }}
-                  >
-                    Klassenverwaltung öffnen
-                  </Button>
-                </Stack>
-              )}
+                    <Button
+                      variant="outlined"
+                      size="small"
+                      startIcon={<AddIcon />}
+                      disabled={isClassArchived}
+                      onClick={() => setOpenAddStudent(true)}
+                      data-testid="exam-roster-footer-add-student"
+                      sx={{
+                        textTransform: 'none',
+                        fontWeight: 700,
+                        borderRadius: '8px',
+                      }}
+                    >
+                      Schüler/in hinzufügen
+                    </Button>
+                    <Button
+                      variant="text"
+                      size="small"
+                      startIcon={<SchoolIcon />}
+                      component={Link}
+                      href={`/classes/${exam.classId}`}
+                      sx={{
+                        textTransform: 'none',
+                        fontWeight: 650,
+                        color: '#475569',
+                      }}
+                    >
+                      Klassenverwaltung öffnen
+                    </Button>
+                  </Stack>
+                )}
               </>
             )}
           </CardContent>
@@ -3400,7 +3427,7 @@ export default function ExamDetailsPage() {
           open={openAddStudent}
           onClose={() => setOpenAddStudent(false)}
           onAddStudent={handleAddStudent}
-          existingStudents={roster}
+          existingStudents={roster.filter((r) => !r.isArchived)}
           title="Schüler/in hinzufügen"
           description={
             <>
