@@ -54,7 +54,7 @@ import {
   findNextUncertaintyTarget,
   buildSiblingNavigationHref,
 } from '@/lib/speed-grading';
-import { buildFeedbackPrintHref } from '@/lib/ux-polish';
+import { openFeedbackPrintView } from '@/lib/ux-polish';
 
 import { ExamCorrectionResult, CorrectedTask, CorrectedStep } from '../../../lib/gemini';
 import { calculateSwissGrade, parseStudentExamUrls } from '../../../lib/grading';
@@ -69,6 +69,7 @@ interface SiblingSubmissionItem {
 }
 
 interface WorkspaceSubmission extends ExamCorrectionResult {
+  id?: string;
   examId?: string;
   examTitle?: string;
   siblingSubmissions?: SiblingSubmissionItem[];
@@ -1311,13 +1312,17 @@ export default function CorrectWorkspace() {
             </Stack>
 
             <Button
-              onClick={() => {
-                const printHref = buildFeedbackPrintHref(data.examId, String(id));
-                if (printHref) {
-                  router.push(printHref);
-                  return;
-                }
-                window.print();
+              type="button"
+              onClick={(event) => {
+                openFeedbackPrintView({
+                  examId: data.examId,
+                  submissionId: id,
+                  fallbackSubmissionId: data.id,
+                  navigate: (href) => router.push(href),
+                  fallbackNavigate: (href) => window.location.assign(href),
+                  fallbackPrint: () => window.print(),
+                  event,
+                });
               }}
               className="glow-button"
               variant="contained"

@@ -379,6 +379,30 @@ test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
     await expect(nextStudentBtn).toBeVisible();
     await nextStudentBtn.click();
     await expect(page.getByText(/Sehr gut gelöst!/i).first()).toBeVisible();
+
+    // Verify "Feedback drucken" deterministically opens print view in current tab with zero stray about:blank tabs (#144)
+    const openedPopups: string[] = [];
+    page.context().on('page', (newPage) => {
+      openedPopups.push(newPage.url());
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const printBtn = page.getByRole('button', { name: 'Feedback drucken' });
+      await expect(printBtn).toBeVisible();
+      await printBtn.click();
+
+      await expect(page).toHaveURL(/\/exams\/.+\/print\?submissionId=.+/);
+      await expect(page.locator('.print-page')).toHaveCount(1);
+      await expect(page.getByText(/Schüler: Sarah Tobler/i)).toBeVisible();
+      await expect(page.getByText(/Max Mustermann/i)).toHaveCount(0);
+      expect(openedPopups).toHaveLength(0);
+      expect(page.context().pages()).toHaveLength(1);
+
+      const backToCorrectLink = page.getByRole('link', { name: 'Zurück zur Korrektur' });
+      await expect(backToCorrectLink).toBeVisible();
+      await backToCorrectLink.click();
+      await expect(page).toHaveURL(/\/correct\/.+/);
+    }
   });
 
   test('3. Duplicate Registration Recovery (#99), Password-Reset Request & Email Verification Landing Page', async ({
