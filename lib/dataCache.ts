@@ -286,6 +286,8 @@ export function invalidateStudents(studentId?: string | null, classId?: string |
   }
   invalidateCache('/api/students');
   invalidateClasses(classId);
+  invalidateCache('/api/exams');
+  invalidateCache('/api/submissions');
 }
 
 export function invalidateLogs(): void {

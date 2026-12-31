@@ -60,6 +60,7 @@ interface PrismaClassInfo {
   subjects?: string[];
   isArchived?: boolean;
   archivedAt?: string | null;
+  archivedStudentsCount?: number;
   totalSubmissions?: number;
   deletionImpact?: ClassDeletionImpact;
   _count: {
@@ -809,6 +810,9 @@ export default function ClassesPage() {
                           </Typography>
                           <Typography variant="body2" sx={{ fontWeight: 700, color: '#334155' }}>
                             {cls._count.students} Schüler
+                            {(cls.archivedStudentsCount ?? 0) > 0
+                              ? ` (+${cls.archivedStudentsCount} archiviert)`
+                              : ''}
                           </Typography>
                         </Stack>
                       </Grid>

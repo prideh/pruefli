@@ -23,6 +23,7 @@ import { getStorageAdapter } from '@/lib/storage';
 import { invalidateSubmissionCache, invalidateLogsCache } from '@/lib/cache';
 import { validateDocument } from '@/lib/document-validation';
 import { isClassArchived } from '@/lib/class-archive';
+import { isStudentArchived, getArchivedStudentIds } from '@/lib/student-archive';
 import {
   computeGradingCacheKey,
   computeGradingHash,
@@ -344,16 +345,28 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
 
         // Resolve student ID via calibrated auto-matching if student was not manually set previously
         let matchedStudentId = submission.studentId || submission.targetStudentId;
-        let suggestedStudentId = submission.suggestedStudentId;
+        if (
+          !submission.studentId &&
+          matchedStudentId &&
+          (await isStudentArchived(matchedStudentId))
+        ) {
+          matchedStudentId = null;
+        }
+        let suggestedStudentId =
+          submission.suggestedStudentId && (await isStudentArchived(submission.suggestedStudentId))
+            ? null
+            : submission.suggestedStudentId;
         let isStudentMatchUncertain = false;
         const extractedStudentName =
           (result.schuelerName || '').trim() || submission.extractedStudentName;
         let classStudents: { id: string; name: string }[] = [];
 
         if (!matchedStudentId && extractedStudentName) {
-          classStudents = await db.student.findMany({
+          const allClassStudents = await db.student.findMany({
             where: { classId: submission.exam.classId },
           });
+          const archivedStudentIds = await getArchivedStudentIds(allClassStudents.map((s) => s.id));
+          classStudents = allClassStudents.filter((s) => !archivedStudentIds.has(s.id));
           const matchResult = matchStudentByNameWithConfidence(
             extractedStudentName,
             classStudents,

@@ -4,6 +4,7 @@ import { getSession } from '@/lib/session';
 import { requireVerifiedEmailForApi } from '@/lib/email-verification';
 import { serverCache, CacheTags } from '@/lib/cache';
 import { getArchivedClassIds } from '@/lib/class-archive';
+import { getArchivedStudentIds } from '@/lib/student-archive';
 import { recoverStaleProcessingSubmissions } from '@/lib/stale-submissions';
 
 async function isSessionTeacherValid(userId: string): Promise<boolean> {
@@ -180,7 +181,10 @@ export async function GET(request: Request | NextRequest) {
       }),
     ]);
 
-    const activeStudents = teacherStudents.filter((s) => !archivedIds.has(s.classId));
+    const archivedStudentIds = await getArchivedStudentIds(teacherStudents.map((s) => s.id));
+    const activeStudents = teacherStudents.filter(
+      (s) => !archivedIds.has(s.classId) && !archivedStudentIds.has(s.id)
+    );
     const activeExams = teacherExams.filter((e) => !archivedIds.has(e.classId));
 
     const studentMap = new Map(activeStudents.map((s) => [s.id, s.name]));
@@ -209,13 +213,16 @@ export async function GET(request: Request | NextRequest) {
         (sub.targetStudentId ? studentMap.get(sub.targetStudentId) : null) ||
         'Nicht zugeordnet';
 
-      let resolvedSuggestedStudentId = sub.suggestedStudentId;
+      let resolvedSuggestedStudentId =
+        sub.suggestedStudentId && archivedStudentIds.has(sub.suggestedStudentId)
+          ? null
+          : sub.suggestedStudentId;
       if (!sub.studentId && !sub.targetStudentId && !resolvedSuggestedStudentId) {
         const subNormName = normExtracted(sub.extractedStudentName);
         const matchingSibling = submissions.find((other) => {
           if (other.id === sub.id || other.examId !== sub.examId) return false;
           const otherStudentId = other.studentId || other.targetStudentId;
-          if (!otherStudentId) return false;
+          if (!otherStudentId || archivedStudentIds.has(otherStudentId)) return false;
           if (subNormName && normExtracted(other.extractedStudentName) === subNormName) {
             return true;
           }
@@ -232,8 +239,12 @@ export async function GET(request: Request | NextRequest) {
         });
 
         if (matchingSibling) {
-          resolvedSuggestedStudentId =
+          const siblingCandidateId =
             matchingSibling.studentId || matchingSibling.targetStudentId || null;
+          resolvedSuggestedStudentId =
+            siblingCandidateId && !archivedStudentIds.has(siblingCandidateId)
+              ? siblingCandidateId
+              : null;
         } else if (studentsByClass[sub.exam.classId]?.length === 1) {
           resolvedSuggestedStudentId = studentsByClass[sub.exam.classId][0].id;
         }

@@ -1038,6 +1038,123 @@ export function formatClassDeletedCompletionMessage(
   return `Die archivierte Klasse „${cleanName}“ wurde endgültig und unwiderruflich gelöscht.`;
 }
 
+export interface StudentDeletionImpact {
+  submissionsCount: number;
+  taskCorrectionsCount: number;
+  scanFilesCount: number;
+}
+
+export interface StudentSubmissionImpactInput {
+  studentExamUrl?: string | null;
+  tasks?: ReadonlyArray<unknown> | null;
+  _count?: {
+    tasks?: number | null;
+  } | null;
+}
+
+/**
+ * Berechnet den konkreten Loesch-Impact einer Schuelerin / eines Schuelers ueber alle Pruefungen:
+ * Anzahl Arbeiten (Submissions), Anzahl Aufgaben-Korrekturen und Anzahl gespeicherter Scan-Dateien.
+ */
+export function computeStudentDeletionImpact(
+  submissions?: ReadonlyArray<StudentSubmissionImpactInput> | null
+): StudentDeletionImpact {
+  if (!Array.isArray(submissions) || submissions.length === 0) {
+    return {
+      submissionsCount: 0,
+      taskCorrectionsCount: 0,
+      scanFilesCount: 0,
+    };
+  }
+
+  let taskCorrectionsCount = 0;
+  let scanFilesCount = 0;
+
+  for (const sub of submissions) {
+    if (!sub) continue;
+    const countFromAggregate = sub._count?.tasks;
+    if (typeof countFromAggregate === 'number' && Number.isFinite(countFromAggregate)) {
+      taskCorrectionsCount += Math.max(0, Math.trunc(countFromAggregate));
+    } else if (Array.isArray(sub.tasks)) {
+      taskCorrectionsCount += sub.tasks.length;
+    }
+
+    if (sub.studentExamUrl) {
+      scanFilesCount += parseStudentExamUrls(sub.studentExamUrl).length;
+    }
+  }
+
+  return {
+    submissionsCount: submissions.length,
+    taskCorrectionsCount,
+    scanFilesCount,
+  };
+}
+
+/**
+ * Formatiert die konkreten Konsequenzen einer endgueltigen Schuelerloeschung
+ * (z. B. "3 Arbeiten, 14 Aufgaben-Korrekturen, 5 Scan-Dateien" oder "0 Arbeiten, 0 Aufgaben-Korrekturen, 0 Scan-Dateien").
+ */
+export function formatStudentDeletionConsequences(impact: StudentDeletionImpact): string {
+  const submissionsCount = Math.max(0, Math.trunc(Number(impact.submissionsCount) || 0));
+  const taskCorrectionsCount = Math.max(0, Math.trunc(Number(impact.taskCorrectionsCount) || 0));
+  const scanFilesCount = Math.max(0, Math.trunc(Number(impact.scanFilesCount) || 0));
+
+  const submissionsLabel = submissionsCount === 1 ? '1 Arbeit' : `${submissionsCount} Arbeiten`;
+  const tasksLabel =
+    taskCorrectionsCount === 1
+      ? '1 Aufgaben-Korrektur'
+      : `${taskCorrectionsCount} Aufgaben-Korrekturen`;
+  const scansLabel = scanFilesCount === 1 ? '1 Scan-Datei' : `${scanFilesCount} Scan-Dateien`;
+
+  return `${submissionsLabel}, ${tasksLabel}, ${scansLabel}`;
+}
+
+/**
+ * Prueft die Tipp-Bestaetigung fuer das endgueltige Loeschen einer archivierten Schuelerin / eines archivierten Schuelers.
+ * Der eingegebene Name muss exakt (nach Trimming) mit dem Namen uebereinstimmen.
+ */
+export function isStudentDeleteConfirmationValid(
+  studentName: string,
+  typedConfirmation: string
+): boolean {
+  if (typeof studentName !== 'string' || typeof typedConfirmation !== 'string') {
+    return false;
+  }
+  const expected = studentName.trim();
+  const actual = typedConfirmation.trim();
+  if (!expected) {
+    return false;
+  }
+  return actual === expected;
+}
+
+/**
+ * Erzeugt den expliziten Checkbox-Text, wenn beim endgueltigen Loeschen bewertete Arbeiten betroffen sind.
+ */
+export function formatStudentDataLossCheckboxLabel(submissionsCount: number): string {
+  const count = Math.max(0, Math.trunc(Number(submissionsCount) || 0));
+  if (count === 1) {
+    return 'Ich weiss, dass 1 bewertete Arbeit gelöscht wird';
+  }
+  return `Ich weiss, dass ${count} bewertete Arbeiten gelöscht werden`;
+}
+
+/**
+ * Erzeugt die klare Abschlussmeldung nach dem endgueltigen Loeschen einer archivierten Schuelerin / eines archivierten Schuelers.
+ */
+export function formatStudentDeletedCompletionMessage(
+  studentName: string,
+  impact?: StudentDeletionImpact
+): string {
+  const cleanName = (studentName || '').trim();
+  if (impact) {
+    const details = formatStudentDeletionConsequences(impact);
+    return `Die archivierte Person „${cleanName}“ (${details}) wurde endgültig und unwiderruflich gelöscht.`;
+  }
+  return `Die archivierte Person „${cleanName}“ wurde endgültig und unwiderruflich gelöscht.`;
+}
+
 export const DUPLICATE_STUDENT_NAME_WARNING =
   'Ein/e Schüler/in mit diesem Namen existiert bereits in dieser Klasse – trotzdem hinzufügen?';
 

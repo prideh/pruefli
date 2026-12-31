@@ -93,7 +93,11 @@ import {
   type GradingFormula,
   type GradeRounding,
 } from '@/lib/grading';
-import { applyUpdatedClassStudentCount, shouldClearWizardValidationError } from '@/lib/ux-polish';
+import {
+  applyUpdatedClassStudentCount,
+  resolveWizardStudentSelection,
+  shouldClearWizardValidationError,
+} from '@/lib/ux-polish';
 import {
   appendReferenceFiles,
   moveReferenceFile,
@@ -495,12 +499,17 @@ export default function Dashboard() {
     return resolveDefaultExamSubjectForClass(classSubjectOptions, exams);
   }, [examSubject, classSubjectOptions, exams]);
 
+  const effectiveSelectedStudentId = React.useMemo(
+    () => resolveWizardStudentSelection(selectedStudentId, students),
+    [selectedStudentId, students]
+  );
+
   const visibleError = React.useMemo(() => {
     if (!error) return '';
     if (
       shouldClearWizardValidationError(error, {
         hasClass: Boolean(selectedClassId),
-        hasStudent: Boolean(selectedStudentId),
+        hasStudent: Boolean(effectiveSelectedStudentId),
         isNewExam: selectedExamId === 'NEW',
         hasTitle: Boolean(examTitle.trim()),
         hasSubject: Boolean((examSubject || effectiveExamSubject).trim()),
@@ -514,7 +523,7 @@ export default function Dashboard() {
   }, [
     error,
     selectedClassId,
-    selectedStudentId,
+    effectiveSelectedStudentId,
     selectedExamId,
     examTitle,
     examSubject,
@@ -536,11 +545,14 @@ export default function Dashboard() {
       if (!classId) return;
 
       try {
-        // Fetch students for class
+        // Fetch students for class (only active / non-archived students)
         const studentsRes = await fetch(`/api/classes/${classId}/students`);
         if (studentsRes.ok) {
           const studentsData = await studentsRes.json();
-          setStudents(studentsData.students || []);
+          const loadedStudents: DashboardStudent[] = studentsData.students || [];
+          setStudents(loadedStudents);
+          setSelectedStudentId((prev) => resolveWizardStudentSelection(prev, loadedStudents));
+          setClasses((prev) => applyUpdatedClassStudentCount(prev, classId, loadedStudents.length));
         }
 
         // Fetch previous exams for class
@@ -703,6 +715,11 @@ export default function Dashboard() {
     }
   };
 
+  const selectedClassIdRef = React.useRef(selectedClassId);
+  useEffect(() => {
+    selectedClassIdRef.current = selectedClassId;
+  }, [selectedClassId]);
+
   // 3. Fetch recent submissions history from DB
   const fetchRecentSubmissions = React.useCallback(
     async (forceRefresh = false) => {
@@ -722,7 +739,48 @@ export default function Dashboard() {
         const subs: DashboardSubmission[] = Array.isArray(data) ? data : data?.submissions || [];
         setRecentSubmissions(subs);
         if (!Array.isArray(data) && data?.studentsByClass) {
-          setStudentsByClass(data.studentsByClass);
+          const latestStudentsByClass = data.studentsByClass;
+          setStudentsByClass(latestStudentsByClass);
+          const activeClassId = selectedClassIdRef.current;
+          if (activeClassId) {
+            const activeForSelected = latestStudentsByClass[activeClassId] || [];
+            setStudents(activeForSelected);
+            setSelectedStudentId((prev) => resolveWizardStudentSelection(prev, activeForSelected));
+            setClasses((prev) =>
+              applyUpdatedClassStudentCount(prev, activeClassId, activeForSelected.length)
+            );
+          }
+          setAssignState((prev) => {
+            const next = { ...prev };
+            for (const s of subs) {
+              const activeIds = new Set(
+                (latestStudentsByClass[s.classId] || []).map((st) => st.id)
+              );
+              if (next[s.id] && !activeIds.has(next[s.id])) {
+                delete next[s.id];
+              }
+              if (
+                s.studentName === 'Nicht zugeordnet' &&
+                s.suggestedStudentId &&
+                activeIds.has(s.suggestedStudentId) &&
+                !next[s.id]
+              ) {
+                next[s.id] = s.suggestedStudentId;
+              }
+            }
+            return next;
+          });
+        } else {
+          // Pre-populate suggestedStudentId in assignState if not already chosen by teacher
+          setAssignState((prev) => {
+            const next = { ...prev };
+            for (const s of subs) {
+              if (s.studentName === 'Nicht zugeordnet' && s.suggestedStudentId && !next[s.id]) {
+                next[s.id] = s.suggestedStudentId;
+              }
+            }
+            return next;
+          });
         }
         if (!Array.isArray(data) && Array.isArray(data?.allExams)) {
           setAllExams(data.allExams);
@@ -730,21 +788,11 @@ export default function Dashboard() {
         if (!Array.isArray(data) && typeof data?.totalExamsCount === 'number') {
           setGlobalExamsCount(data.totalExamsCount);
         }
-        // Pre-populate suggestedStudentId in assignState if not already chosen by teacher
-        setAssignState((prev) => {
-          const next = { ...prev };
-          for (const s of subs) {
-            if (s.studentName === 'Nicht zugeordnet' && s.suggestedStudentId && !next[s.id]) {
-              next[s.id] = s.suggestedStudentId;
-            }
-          }
-          return next;
-        });
       } catch (err) {
         console.error('Error fetching recent submissions or global exams count:', err);
       }
     },
-    [setAssignState]
+    [setAssignState, setSelectedStudentId]
   );
 
   // 1. Verify Authentication & Load Initial Data
@@ -873,8 +921,8 @@ export default function Dashboard() {
     }
 
     if (directFiles.length > 0) {
-      if (selectedStudentId === 'AUTO' || directFiles.length > 1) {
-        if (selectedStudentId !== 'AUTO' && directFiles.length > 1) {
+      if (effectiveSelectedStudentId === 'AUTO' || directFiles.length > 1) {
+        if (effectiveSelectedStudentId !== 'AUTO' && directFiles.length > 1) {
           setSelectedStudentId('AUTO');
         }
         setStudentFiles((prev) => [...prev, ...directFiles]);
@@ -1018,7 +1066,7 @@ export default function Dashboard() {
       setError('Bitte wähle eine Klasse aus.');
       return;
     }
-    if (!selectedStudentId) {
+    if (!effectiveSelectedStudentId) {
       setError('Bitte wähle einen Schüler oder Auto-Match aus.');
       return;
     }
@@ -1087,8 +1135,8 @@ export default function Dashboard() {
           formData.append('examId', selectedExamId);
         }
 
-        if (selectedStudentId !== 'AUTO') {
-          formData.append('studentId', selectedStudentId);
+        if (effectiveSelectedStudentId !== 'AUTO') {
+          formData.append('studentId', effectiveSelectedStudentId);
         }
 
         const res = await fetch('/api/correct', {
@@ -1911,7 +1959,7 @@ export default function Dashboard() {
                           <InputLabel id="student-select-label">Schüler-Zuordnung</InputLabel>
                           <Select
                             labelId="student-select-label"
-                            value={selectedStudentId}
+                            value={effectiveSelectedStudentId}
                             label="Schüler-Zuordnung"
                             onChange={(e) => {
                               const val = e.target.value;
@@ -2789,7 +2837,7 @@ export default function Dashboard() {
               </Card>
 
               {/* Step 3: Student Upload Scan */}
-              {selectedStudentId && (
+              {effectiveSelectedStudentId && (
                 <Card
                   id="student-upload-card"
                   sx={{ borderRadius: '12px', border: '1px solid #e2e8f0', boxShadow: 'none' }}
@@ -2818,7 +2866,7 @@ export default function Dashboard() {
                         <Box component="span" sx={{ color: 'primary.main', fontWeight: 'bold' }}>
                           ③
                         </Box>{' '}
-                        {selectedStudentId === 'AUTO'
+                        {effectiveSelectedStudentId === 'AUTO'
                           ? 'Schülerarbeiten hochladen (Mehrfach-Upload)'
                           : 'Schülerarbeit hochladen (Scans/Fotos/PDF)'}
                       </Typography>
@@ -2912,7 +2960,7 @@ export default function Dashboard() {
                       onClick={() => {
                         const input = document.createElement('input');
                         input.type = 'file';
-                        input.multiple = selectedStudentId === 'AUTO';
+                        input.multiple = effectiveSelectedStudentId === 'AUTO';
                         input.accept = 'image/*,application/pdf';
                         input.onchange = (e: Event) => {
                           const target = e.target as HTMLInputElement;
@@ -2940,7 +2988,7 @@ export default function Dashboard() {
                     >
                       {studentFiles.length > 0 ? (
                         <Stack spacing={1.5} sx={{ width: '100%' }}>
-                          {selectedStudentId === 'AUTO' ? (
+                          {effectiveSelectedStudentId === 'AUTO' ? (
                             <>
                               <Typography
                                 variant="subtitle2"
@@ -3072,7 +3120,7 @@ export default function Dashboard() {
                             Zieh die Arbeit(en) hierher oder klicke zum Auswählen
                           </Typography>
                           <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                            {selectedStudentId === 'AUTO'
+                            {effectiveSelectedStudentId === 'AUTO'
                               ? 'Wähle eine oder mehrere Dateien aus • PDF, JPG, PNG'
                               : 'Wähle eine einzelne Datei aus • PDF, JPG, PNG'}
                           </Typography>
@@ -3095,7 +3143,7 @@ export default function Dashboard() {
                       if (!selectedClassId) {
                         missingRequirements.push('Klasse auswählen (Schritt ①)');
                       }
-                      if (!selectedStudentId) {
+                      if (!effectiveSelectedStudentId) {
                         missingRequirements.push('Schülerzuordnung auswählen (Schritt ①)');
                       }
                       if (selectedExamId === 'NEW') {
@@ -3238,7 +3286,12 @@ export default function Dashboard() {
                       const activeClassIdForAssign = activeExamOption?.classId || sub.classId;
                       const availableStudentsForAssign =
                         studentsByClass[activeClassIdForAssign] || students;
-                      const selectedAssignStudentId = assignState[sub.id] || '';
+                      const rawAssignStudentId = assignState[sub.id] || '';
+                      const selectedAssignStudentId = availableStudentsForAssign.some(
+                        (st) => st.id === rawAssignStudentId
+                      )
+                        ? rawAssignStudentId
+                        : '';
                       const hasExistingCorrectionForSelectedStudent = Boolean(
                         selectedAssignStudentId &&
                         recentSubmissions.some(
@@ -3644,17 +3697,17 @@ export default function Dashboard() {
         studentId={
           qrDialogMode === 'contextual' &&
           qrTargetMode === 'SUBMISSION' &&
-          selectedStudentId &&
-          selectedStudentId !== 'AUTO'
-            ? selectedStudentId
+          effectiveSelectedStudentId &&
+          effectiveSelectedStudentId !== 'AUTO'
+            ? effectiveSelectedStudentId
             : null
         }
         studentName={
           qrDialogMode === 'contextual' &&
           qrTargetMode === 'SUBMISSION' &&
-          selectedStudentId &&
-          selectedStudentId !== 'AUTO'
-            ? students.find((s) => s.id === selectedStudentId)?.name || null
+          effectiveSelectedStudentId &&
+          effectiveSelectedStudentId !== 'AUTO'
+            ? students.find((s) => s.id === effectiveSelectedStudentId)?.name || null
             : null
         }
         onRefreshSubmissions={fetchRecentSubmissions}
@@ -3679,11 +3732,11 @@ export default function Dashboard() {
           setPdfSplitQueue((prev) => prev.slice(1));
         }}
         onConfirmSplit={({ files }) => {
-          if (files.length > 1 && selectedStudentId !== 'AUTO') {
+          if (files.length > 1 && effectiveSelectedStudentId !== 'AUTO') {
             setSelectedStudentId('AUTO');
           }
           setStudentFiles((prev) => {
-            if (selectedStudentId !== 'AUTO' && files.length === 1 && prev.length === 0) {
+            if (effectiveSelectedStudentId !== 'AUTO' && files.length === 1 && prev.length === 0) {
               return [files[0]];
             }
             return [...prev, ...files];

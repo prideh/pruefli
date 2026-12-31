@@ -1,9 +1,11 @@
 'use client';
 
 import * as React from 'react';
+import { useState } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import Link from 'next/link';
 import {
+  Alert,
   Box,
   Typography,
   Button,
@@ -33,16 +35,39 @@ import LightbulbIcon from '@mui/icons-material/Lightbulb';
 import TrendingUpIcon from '@mui/icons-material/TrendingUp';
 import AssignmentIcon from '@mui/icons-material/Assignment';
 import WorkspacePremiumIcon from '@mui/icons-material/WorkspacePremium';
+import ArchiveIcon from '@mui/icons-material/Archive';
+import UnarchiveIcon from '@mui/icons-material/Unarchive';
+import DeleteIcon from '@mui/icons-material/Delete';
 import { LineChart } from '@mui/x-charts/LineChart';
 import DashboardLayout from '@/components/DashboardLayout';
 import ErrorState from '@/components/ErrorState';
-import { useDataCache } from '@/lib/dataCache';
+import {
+  StudentArchiveDialog,
+  StudentPermanentDeleteDialog,
+} from '@/components/StudentArchiveDialogs';
+import { getErrorMessage } from '@/lib/api-error';
+import {
+  useDataCache,
+  invalidateStudents,
+  invalidateClasses,
+  invalidateExams,
+  invalidateSubmissions,
+} from '@/lib/dataCache';
+import {
+  formatStudentDeletedCompletionMessage,
+  isStudentDeleteConfirmationValid,
+  type StudentDeletionImpact,
+} from '@/lib/grading';
 
 interface StudentData {
   id: string;
   name: string;
   className: string;
   classId: string;
+  isClassArchived?: boolean;
+  isArchived?: boolean;
+  archivedAt?: string | null;
+  deletionImpact?: StudentDeletionImpact & { summaryText?: string };
   createdAt: string;
 }
 
@@ -74,6 +99,7 @@ interface SubmissionHistoryData {
 
 interface StudentDetailsApiResponse {
   student: StudentData;
+  deletionImpact?: StudentDeletionImpact & { summaryText?: string };
   stats: StatsData;
   trajectory: TrajectoryData[];
   submissions: SubmissionHistoryData[];
@@ -83,12 +109,15 @@ export default function StudentDetailsPage() {
   const router = useRouter();
   const params = useParams();
   const studentId = params.id as string;
+  const deletedRedirectingRef = React.useRef(false);
 
   const fetchStudentApi = React.useCallback(async () => {
     const res = await fetch(`/api/students/${studentId}`);
     if (!res.ok) {
       if (res.status === 404) {
-        router.replace('/classes');
+        if (!deletedRedirectingRef.current) {
+          router.replace('/classes');
+        }
         throw new Error('Schüler nicht gefunden.');
       }
       throw new Error('Schülerdetails konnten nicht geladen werden.');
@@ -111,6 +140,153 @@ export default function StudentDetailsPage() {
   const stats = cachedDetails?.stats || null;
   const trajectory = cachedDetails?.trajectory || [];
   const submissions = cachedDetails?.submissions || [];
+
+  const isClassArchived = Boolean(student?.isClassArchived);
+  const isStudentArchived = Boolean(student?.isArchived);
+
+  const [actionLoading, setActionLoading] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [actionSuccess, setActionSuccess] = useState('');
+  const [openArchiveDialog, setOpenArchiveDialog] = useState(false);
+  const [openDeleteDialog, setOpenDeleteDialog] = useState(false);
+  const [deleteConfirmName, setDeleteConfirmName] = useState('');
+  const [deleteDataLossConfirmed, setDeleteDataLossConfirmed] = useState(false);
+  const [deleteLiveImpact, setDeleteLiveImpact] = useState<StudentDeletionImpact | null>(null);
+
+  const effectiveDeleteImpact: StudentDeletionImpact = React.useMemo(() => {
+    if (deleteLiveImpact) return deleteLiveImpact;
+    const source = cachedDetails?.deletionImpact || student?.deletionImpact;
+    if (source) {
+      return {
+        submissionsCount: source.submissionsCount ?? 0,
+        taskCorrectionsCount: source.taskCorrectionsCount ?? 0,
+        scanFilesCount: source.scanFilesCount ?? 0,
+      };
+    }
+    return {
+      submissionsCount: submissions.length,
+      taskCorrectionsCount: 0,
+      scanFilesCount: 0,
+    };
+  }, [
+    deleteLiveImpact,
+    cachedDetails?.deletionImpact,
+    student?.deletionImpact,
+    submissions.length,
+  ]);
+
+  const invalidateRelatedCaches = (classId?: string) => {
+    invalidateStudents(studentId, classId);
+    invalidateClasses(classId);
+    invalidateExams(undefined, classId);
+    invalidateSubmissions(undefined, undefined, classId, studentId);
+  };
+
+  const handleArchiveToggle = async (archived: boolean) => {
+    if (!student) return;
+    setActionLoading(true);
+    setActionError('');
+    setActionSuccess('');
+    try {
+      const res = await fetch(`/api/students/${student.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archived }),
+      });
+      if (!res.ok) {
+        const msg = await getErrorMessage(
+          res,
+          archived
+            ? 'Schüler/in konnte nicht archiviert werden.'
+            : 'Schüler/in konnte nicht wiederhergestellt werden.'
+        );
+        setActionError(msg);
+        return;
+      }
+      setOpenArchiveDialog(false);
+      invalidateRelatedCaches(student.classId);
+      await fetchData();
+      setActionSuccess(
+        archived
+          ? `„${student.name}“ wurde archiviert. Bewertete Arbeiten bleiben im Klassenschnitt erhalten.`
+          : `„${student.name}“ wurde wiederhergestellt und ist wieder in der aktiven Klassenliste.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Status konnte nicht geändert werden.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleOpenDeleteDialog = () => {
+    if (!student) return;
+    setActionError('');
+    setDeleteConfirmName('');
+    setDeleteDataLossConfirmed(false);
+    setDeleteLiveImpact(effectiveDeleteImpact);
+    setOpenDeleteDialog(true);
+    // Load fresh live impact directly from DB
+    fetch(`/api/students/${student.id}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.deletionImpact) {
+          setDeleteLiveImpact({
+            submissionsCount: data.deletionImpact.submissionsCount ?? 0,
+            taskCorrectionsCount: data.deletionImpact.taskCorrectionsCount ?? 0,
+            scanFilesCount: data.deletionImpact.scanFilesCount ?? 0,
+          });
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handlePermanentDelete = async () => {
+    if (!student) return;
+    if (!isStudentDeleteConfirmationValid(student.name, deleteConfirmName)) {
+      setActionError(`Bitte gib zur Bestätigung den exakten Namen „${student.name}“ ein.`);
+      return;
+    }
+    if (effectiveDeleteImpact.submissionsCount > 0 && !deleteDataLossConfirmed) {
+      setActionError(
+        'Bitte bestätige ausdrücklich, dass die vorhandenen bewerteten Arbeiten gelöscht werden.'
+      );
+      return;
+    }
+
+    setActionLoading(true);
+    setActionError('');
+    try {
+      const res = await fetch(`/api/students/${student.id}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirmName: deleteConfirmName.trim(),
+          confirmDataLoss:
+            effectiveDeleteImpact.submissionsCount > 0 ? deleteDataLossConfirmed : true,
+        }),
+      });
+      if (!res.ok) {
+        const msg = await getErrorMessage(res, 'Schüler/in konnte nicht gelöscht werden.');
+        setActionError(msg);
+        return;
+      }
+      const resData = await res.json().catch(() => null);
+      const completionMsg =
+        resData?.message ||
+        formatStudentDeletedCompletionMessage(student.name, effectiveDeleteImpact);
+      deletedRedirectingRef.current = true;
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem('pruefli_student_deleted_notice', completionMsg);
+      }
+      invalidateRelatedCaches(student.classId);
+      setOpenDeleteDialog(false);
+      router.replace(`/classes/${student.classId}`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Fehler beim Löschen.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -179,18 +355,140 @@ export default function StudentDetailsPage() {
             }}
           >
             <Box>
-              <Typography
-                variant="h4"
-                sx={{ fontWeight: 800, color: '#0f172a', letterSpacing: '-0.02em', mb: 0.5 }}
+              <Stack
+                direction="row"
+                spacing={1.5}
+                sx={{ alignItems: 'center', flexWrap: 'wrap', mb: 0.5 }}
               >
-                {student?.name} (Profil)
-              </Typography>
+                <Typography
+                  variant="h4"
+                  sx={{ fontWeight: 800, color: '#0f172a', letterSpacing: '-0.02em' }}
+                >
+                  {student?.name} (Profil)
+                </Typography>
+                {isStudentArchived && (
+                  <Chip
+                    icon={<ArchiveIcon sx={{ fontSize: '0.95rem !important' }} />}
+                    label="Archiviert"
+                    size="small"
+                    data-testid="student-archived-chip"
+                    sx={{
+                      fontWeight: 700,
+                      backgroundColor: '#e2e8f0',
+                      color: '#334155',
+                      borderRadius: '6px',
+                    }}
+                  />
+                )}
+              </Stack>
               <Typography variant="body2" sx={{ color: 'text.secondary', fontWeight: 600 }}>
                 Klasse: {student?.className} • Eingeschrieben am {student?.createdAt}
+                {isStudentArchived && student?.archivedAt
+                  ? ` • Archiviert am ${new Date(student.archivedAt).toLocaleDateString('de-CH')}`
+                  : ''}
               </Typography>
             </Box>
+
+            {student && !isClassArchived && (
+              <Stack direction="row" spacing={1.5} sx={{ flexWrap: 'wrap' }}>
+                {!isStudentArchived ? (
+                  <Button
+                    variant="outlined"
+                    startIcon={<ArchiveIcon />}
+                    data-testid="student-profile-archive-button"
+                    onClick={() => {
+                      setActionError('');
+                      setOpenArchiveDialog(true);
+                    }}
+                    sx={{
+                      borderRadius: '8px',
+                      textTransform: 'none',
+                      fontWeight: 650,
+                      color: '#334155',
+                      borderColor: '#cbd5e1',
+                      '&:hover': { backgroundColor: '#f8fafc', borderColor: '#94a3b8' },
+                    }}
+                  >
+                    Archivieren
+                  </Button>
+                ) : (
+                  <>
+                    <Button
+                      variant="contained"
+                      startIcon={
+                        actionLoading ? (
+                          <CircularProgress size={16} color="inherit" />
+                        ) : (
+                          <UnarchiveIcon />
+                        )
+                      }
+                      disabled={actionLoading}
+                      data-testid="student-profile-unarchive-button"
+                      onClick={() => handleArchiveToggle(false)}
+                      sx={{
+                        borderRadius: '8px',
+                        textTransform: 'none',
+                        fontWeight: 700,
+                        backgroundColor: '#1b77d1',
+                      }}
+                    >
+                      Wiederherstellen
+                    </Button>
+                    <Button
+                      variant="outlined"
+                      color="error"
+                      startIcon={<DeleteIcon />}
+                      disabled={actionLoading}
+                      data-testid="student-profile-permanent-delete-button"
+                      onClick={handleOpenDeleteDialog}
+                      sx={{
+                        borderRadius: '8px',
+                        textTransform: 'none',
+                        fontWeight: 650,
+                      }}
+                    >
+                      Endgültig löschen
+                    </Button>
+                  </>
+                )}
+              </Stack>
+            )}
           </Box>
         </Stack>
+
+        {isStudentArchived && (
+          <Alert
+            severity="info"
+            icon={<ArchiveIcon sx={{ color: '#0369a1' }} />}
+            sx={{
+              borderRadius: '12px',
+              border: '1px solid #bae6fd',
+              backgroundColor: '#f0f9ff',
+              color: '#0c4a6e',
+            }}
+          >
+            <strong>Archivierte/r Schüler/in:</strong> Diese Person erscheint nicht mehr in der
+            aktiven Klassenliste, im Korrektur-Wizard oder in der Namenserkennung. Alle bewerteten
+            Arbeiten, Korrekturen und Scans bleiben unverändert gespeichert und zählen weiterhin im
+            Klassenschnitt.
+          </Alert>
+        )}
+
+        {actionSuccess && (
+          <Alert
+            severity="success"
+            onClose={() => setActionSuccess('')}
+            sx={{ borderRadius: '8px', fontWeight: 600 }}
+          >
+            {actionSuccess}
+          </Alert>
+        )}
+
+        {actionError && !openArchiveDialog && !openDeleteDialog && (
+          <Alert severity="error" onClose={() => setActionError('')} sx={{ borderRadius: '8px' }}>
+            {actionError}
+          </Alert>
+        )}
 
         {/* 1. Student Summary Statistics Cards */}
         <Grid container spacing={3}>
@@ -631,6 +929,50 @@ export default function StudentDetailsPage() {
             )}
           </CardContent>
         </Card>
+
+        {student && (
+          <>
+            <StudentArchiveDialog
+              open={openArchiveDialog}
+              studentName={student.name}
+              loading={actionLoading}
+              error={actionError}
+              onClose={() => {
+                setOpenArchiveDialog(false);
+                setActionError('');
+              }}
+              onConfirm={() => {
+                void handleArchiveToggle(true);
+              }}
+            />
+            <StudentPermanentDeleteDialog
+              open={openDeleteDialog}
+              studentName={student.name}
+              impact={effectiveDeleteImpact}
+              confirmName={deleteConfirmName}
+              onConfirmNameChange={(val) => {
+                setDeleteConfirmName(val);
+                if (actionError) setActionError('');
+              }}
+              dataLossConfirmed={deleteDataLossConfirmed}
+              onDataLossConfirmedChange={(checked) => {
+                setDeleteDataLossConfirmed(checked);
+                if (actionError) setActionError('');
+              }}
+              loading={actionLoading}
+              error={actionError}
+              onClose={() => {
+                setOpenDeleteDialog(false);
+                setDeleteConfirmName('');
+                setDeleteDataLossConfirmed(false);
+                setActionError('');
+              }}
+              onConfirm={() => {
+                void handlePermanentDelete();
+              }}
+            />
+          </>
+        )}
       </Box>
     </DashboardLayout>
   );

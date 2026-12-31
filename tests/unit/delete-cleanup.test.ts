@@ -238,7 +238,15 @@ describe('Datenschutz: Scan-Dateien bei Kaskadenloeschung bereinigen', () => {
         id: mockStudentId,
         name: 'Anna Keller',
         classId: 'class-9b',
+        archivedAt: new Date('2026-06-01T00:00:00Z'),
         class: { teacherId: mockTeacherId },
+        submissions: [
+          {
+            id: 'sub-anna-1',
+            studentExamUrl: '/uploads/students/anna.pdf',
+            _count: { tasks: 2 },
+          },
+        ],
       } as unknown as Awaited<ReturnType<typeof db.student.findUnique>>);
 
       vi.mocked(db.submission.findMany).mockResolvedValueOnce([
@@ -252,6 +260,8 @@ describe('Datenschutz: Scan-Dateien bei Kaskadenloeschung bereinigen', () => {
 
       const req = new Request(`http://localhost/api/students/${mockStudentId}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmName: 'Anna Keller', confirmDataLoss: true }),
       });
       const res = await deleteStudent(req, { params: Promise.resolve({ id: mockStudentId }) });
 
@@ -265,7 +275,15 @@ describe('Datenschutz: Scan-Dateien bei Kaskadenloeschung bereinigen', () => {
         id: mockStudentId,
         name: 'Anna Keller',
         classId: 'class-9b',
+        archivedAt: new Date('2026-06-01T00:00:00Z'),
         class: { teacherId: mockTeacherId },
+        submissions: [
+          {
+            id: 'sub-anna-1',
+            studentExamUrl: '/uploads/students/anna.pdf',
+            _count: { tasks: 2 },
+          },
+        ],
       } as unknown as Awaited<ReturnType<typeof db.student.findUnique>>);
 
       vi.mocked(db.submission.findMany).mockResolvedValueOnce([
@@ -276,6 +294,8 @@ describe('Datenschutz: Scan-Dateien bei Kaskadenloeschung bereinigen', () => {
 
       const req = new Request(`http://localhost/api/students/${mockStudentId}`, {
         method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmName: 'Anna Keller', confirmDataLoss: true }),
       });
       const res = await deleteStudent(req, { params: Promise.resolve({ id: mockStudentId }) });
 

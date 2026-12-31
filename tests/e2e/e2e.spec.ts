@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { Pool } from 'pg';
+import fs from 'fs';
+import path from 'path';
 import { signEmailVerificationToken } from '@/lib/jwt';
 
 test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
@@ -474,5 +476,215 @@ test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
     await expect(page).toHaveURL(/\/login/, { timeout: 10000 });
     await expect(page.getByText('Sitzung wird geladen...')).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Anmelden/i })).toBeVisible();
+  });
+
+  test('5. Student archive, unarchive, preserved statistics, and protected permanent delete with DB cascade (#143)', async ({
+    page,
+  }) => {
+    // Sign in as the seeded verified teacher (avoids consuming /api/auth/register rate-limit quota)
+    const loginRes = await page.request.post('/api/auth/login', {
+      data: {
+        email: 'lehrer@schule.ch',
+        password: 'password123',
+      },
+    });
+    expect(loginRes.status()).toBe(200);
+
+    // Create an isolated class and two pupils via real API
+    const ts = Date.now();
+    const clsRes = await page.request.post('/api/classes', {
+      data: { name: `Sek 3a ${ts}` },
+    });
+    expect(clsRes.status()).toBe(200);
+    const classId143: string = (await clsRes.json()).class.id;
+
+    const st1Res = await page.request.post(`/api/classes/${classId143}/students`, {
+      data: { name: 'Anna Bleibt' },
+    });
+    expect(st1Res.status()).toBe(200);
+    const st1Id: string = (await st1Res.json()).student.id;
+
+    const st2Res = await page.request.post(`/api/classes/${classId143}/students`, {
+      data: { name: 'Ben Geloescht' },
+    });
+    expect(st2Res.status()).toBe(200);
+    const st2Id: string = (await st2Res.json()).student.id;
+
+    // Create real scan files on local storage to verify physical storage cleanup
+    const storageDir = path.join(process.cwd(), 'storage', 'uploads');
+    fs.mkdirSync(storageDir, { recursive: true });
+    const scanFileKey1 = `e2e-143-b1-${ts}.pdf`;
+    const scanFileKey2a = `e2e-143-b2a-${ts}.jpg`;
+    const scanFileKey2b = `e2e-143-b2b-${ts}.jpg`;
+    const scanPaths = [scanFileKey1, scanFileKey2a, scanFileKey2b].map((k) =>
+      path.join(storageDir, k)
+    );
+    for (const filePath of scanPaths) {
+      fs.writeFileSync(filePath, Buffer.from('e2e-dummy-scan'));
+    }
+
+    // Seed two exams + graded submissions + task & step corrections in PostgreSQL
+    const connectionString =
+      process.env.DATABASE_URL ||
+      'postgresql://postgres:postgres@localhost:5432/grade_ai?schema=public';
+    const pool = new Pool({ connectionString });
+    const nowIso = new Date().toISOString();
+    const exam1Id = `e2e-exam-143-1-${ts}`;
+    const exam2Id = `e2e-exam-143-2-${ts}`;
+    const sub1Id = `e2e-sub-143-1-${ts}`;
+    const sub2Id = `e2e-sub-143-2-${ts}`;
+    const sub3Id = `e2e-sub-143-3-${ts}`;
+    const tc1Id = `e2e-tc-143-1-${ts}`;
+    const tc2Id = `e2e-tc-143-2-${ts}`;
+    const tc3Id = `e2e-tc-143-3-${ts}`;
+    const sc1Id = `e2e-sc-143-1-${ts}`;
+
+    try {
+      await pool.query(
+        `INSERT INTO "Exam" ("id", "title", "subject", "rubricText", "maxPoints", "classId", "createdAt", "updatedAt")
+         VALUES ($1, 'Algebra 1', 'Mathematik', 'Musterloesung', 20, $3, $4, $4),
+                ($2, 'Geometrie 2', 'Mathematik', 'Musterloesung', 20, $3, $4, $4)`,
+        [exam1Id, exam2Id, classId143, nowIso]
+      );
+      await pool.query(
+        `INSERT INTO "Submission" ("id", "examId", "studentId", "status", "earnedPoints", "gradeRaw", "gradeRounded", "strengths", "weaknesses", "studentExamUrl", "createdAt", "updatedAt")
+         VALUES ($1, $4, $6, 'COMPLETED', 20, 6.0, '6.0', ARRAY['Top'], ARRAY[]::text[], '/uploads/nonexistent-e2e-a.pdf', $8, $8),
+                ($2, $4, $7, 'COMPLETED', 12, 4.0, '4.0', ARRAY[]::text[], ARRAY[]::text[], $9, $8, $8),
+                ($3, $5, $7, 'COMPLETED', 12, 4.0, '4.0', ARRAY[]::text[], ARRAY[]::text[], $10, $8, $8)`,
+        [
+          sub1Id,
+          sub2Id,
+          sub3Id,
+          exam1Id,
+          exam2Id,
+          st1Id,
+          st2Id,
+          nowIso,
+          `/uploads/${scanFileKey1}`,
+          JSON.stringify([`/uploads/${scanFileKey2a}`, `/uploads/${scanFileKey2b}`]),
+        ]
+      );
+      await pool.query(
+        `INSERT INTO "TaskCorrection" ("id", "submissionId", "taskId", "title", "studentAnswer", "erzieltePunkte", "maximalPunkte", "status", "lehrerKommentar", "orderIndex", "createdAt", "updatedAt")
+         VALUES ($1, $4, '1', 'Aufgabe 1', 'x=4', 6, 10, 'Korrekt', '', 0, $6, $6),
+                ($2, $4, '2', 'Aufgabe 2', 'y=2', 6, 10, 'Korrekt', '', 1, $6, $6),
+                ($3, $5, '1', 'Aufgabe 1', 'a=3', 12, 20, 'Korrekt', '', 0, $6, $6)`,
+        [tc1Id, tc2Id, tc3Id, sub2Id, sub3Id, nowIso]
+      );
+      await pool.query(
+        `INSERT INTO "StepCorrection" ("id", "taskCorrectionId", "schrittIndex", "schrittText", "istKorrekt", "fehlerTyp", "erreichtePunkte", "maximalPunkte", "begruendung", "istUnsicher", "createdAt", "updatedAt")
+         VALUES ($1, $2, 0, 'x=4', true, 'KeinFehler', 6, 10, 'Korrekt', false, $3, $3)`,
+        [sc1Id, tc1Id, nowIso]
+      );
+
+      // Direct DELETE on active pupil must be rejected with HTTP 400
+      const activeDelRes = await page.request.delete(`/api/students/${st2Id}`, {
+        data: { confirmName: 'Ben Geloescht' },
+      });
+      expect(activeDelRes.status()).toBe(400);
+
+      // Open class page: initial class average = (6.0 + 4.0 + 4.0) / 3 = 4.67
+      await page.goto(`/classes/${classId143}`);
+      await expect(page.getByText('4.67').first()).toBeVisible({ timeout: 15000 });
+      await expect(page.getByTestId('class-students-tab-active')).toContainText('(2)');
+
+      // Archive Ben Geloescht via UI
+      await page
+        .getByTestId('active-students-table')
+        .getByRole('row', { name: /Ben Geloescht/ })
+        .getByRole('button', { name: 'Archivieren' })
+        .click();
+      await page.getByTestId('confirm-archive-student-button').click();
+
+      // Active list drops to 1, archived becomes 1, class average STAYS 4.67 without reload
+      await expect(page.getByTestId('class-students-tab-active')).toContainText('(1)');
+      await expect(page.getByTestId('class-students-tab-archived')).toContainText('(1)');
+      await expect(page.getByText('4.67').first()).toBeVisible();
+
+      // Active student API excludes archived student
+      const activeApiRes = await page.request.get(`/api/classes/${classId143}/students`);
+      expect(activeApiRes.status()).toBe(200);
+      const activeApiJson = await activeApiRes.json();
+      expect(activeApiJson.students.map((s: { id: string }) => s.id)).toEqual([st1Id]);
+
+      // Restore (unarchive) from Archiviert tab and verify Ben returns to active roster
+      await page.getByTestId('class-students-tab-archived').click();
+      await page
+        .getByTestId('archived-students-table')
+        .getByRole('row', { name: /Ben Geloescht/ })
+        .getByRole('button', { name: 'Wiederherstellen' })
+        .click();
+      await expect(page.getByTestId('class-students-tab-active')).toContainText('(2)');
+      await expect(page.getByTestId('class-students-tab-archived')).toContainText('(0)');
+
+      // Re-archive Ben Geloescht, then open Endgueltig loeschen
+      await page.getByTestId('class-students-tab-active').click();
+      await page
+        .getByTestId('active-students-table')
+        .getByRole('row', { name: /Ben Geloescht/ })
+        .getByRole('button', { name: 'Archivieren' })
+        .click();
+      await page.getByTestId('confirm-archive-student-button').click();
+      await expect(page.getByTestId('class-students-tab-archived')).toContainText('(1)');
+
+      await page.getByTestId('class-students-tab-archived').click();
+      await page
+        .getByTestId('archived-students-table')
+        .getByRole('row', { name: /Ben Geloescht/ })
+        .getByRole('button', { name: 'Endgültig löschen' })
+        .click();
+
+      const delDialog = page.getByRole('dialog');
+      await expect(delDialog.getByTestId('student-deletion-impact-summary')).toHaveText(
+        '2 Arbeiten, 3 Aufgaben-Korrekturen, 3 Scan-Dateien'
+      );
+      await expect(delDialog).toContainText('der Klassenschnitt ändert sich danach');
+
+      const confirmBtn = delDialog.getByTestId('confirm-permanent-delete-student-button');
+      await expect(confirmBtn).toBeDisabled();
+      await delDialog.getByTestId('student-delete-confirm-name-input').fill('Ben Geloescht');
+      await expect(confirmBtn).toBeDisabled(); // checkbox required because 2 works exist
+      await delDialog.getByTestId('student-delete-dataloss-checkbox').check();
+      await expect(confirmBtn).toBeEnabled();
+      await confirmBtn.click();
+
+      // Wait for live update without reload: archived tab -> 0, class average -> 6.00
+      await expect(delDialog).toBeHidden();
+      await expect(page.getByTestId('class-students-tab-archived')).toContainText('(0)');
+      await expect(page.getByText('6.00').first()).toBeVisible();
+
+      // Verify scan files were physically deleted from storage
+      for (const filePath of scanPaths) {
+        expect(fs.existsSync(filePath)).toBe(false);
+      }
+
+      // Verify PostgreSQL cascade deleted Student, Submissions, TaskCorrections, StepCorrections & student_archives
+      const remStudents = await pool.query('SELECT id FROM "Student" WHERE id = $1', [st2Id]);
+      const remSubs = await pool.query('SELECT id FROM "Submission" WHERE "studentId" = $1', [
+        st2Id,
+      ]);
+      const remTasks = await pool.query(
+        'SELECT id FROM "TaskCorrection" WHERE id IN ($1, $2, $3)',
+        [tc1Id, tc2Id, tc3Id]
+      );
+      const remSteps = await pool.query('SELECT id FROM "StepCorrection" WHERE id = $1', [sc1Id]);
+      const remArchives = await pool.query(
+        'SELECT student_id FROM student_archives WHERE student_id = $1',
+        [st2Id]
+      );
+      expect(remStudents.rows.length).toBe(0);
+      expect(remSubs.rows.length).toBe(0);
+      expect(remTasks.rows.length).toBe(0);
+      expect(remSteps.rows.length).toBe(0);
+      expect(remArchives.rows.length).toBe(0);
+    } finally {
+      for (const filePath of scanPaths) {
+        if (fs.existsSync(filePath)) {
+          fs.unlinkSync(filePath);
+        }
+      }
+      await pool.query('DELETE FROM "Class" WHERE id = $1', [classId143]).catch(() => undefined);
+      await pool.end();
+    }
   });
 });

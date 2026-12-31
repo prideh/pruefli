@@ -12,6 +12,7 @@ import {
   invalidateLogsCache,
 } from '@/lib/cache';
 import { isClassArchived } from '@/lib/class-archive';
+import { isStudentArchived } from '@/lib/student-archive';
 
 // GET: Fetch a submission by ID and map to standard ExamCorrectionResult
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -103,6 +104,13 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       (await isClassArchived(submission.exam.classId)) ||
       Boolean((submission.exam.class as { archivedAt?: Date | string | null })?.archivedAt);
 
+    const resolvedSuggestedStudentId =
+      !submission.studentId &&
+      submission.suggestedStudentId &&
+      (await isStudentArchived(submission.suggestedStudentId))
+        ? null
+        : submission.suggestedStudentId;
+
     // Map DB relational model to ExamCorrectionResult frontend format
     const responseData = {
       id: submission.id,
@@ -119,7 +127,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
           ? `${submission.extractedStudentName} (Nicht zugeordnet)`
           : 'Nicht zugeordnet'),
       extractedStudentName: submission.extractedStudentName,
-      suggestedStudentId: submission.suggestedStudentId,
+      suggestedStudentId: resolvedSuggestedStudentId,
       isStudentMatchUncertain: submission.isStudentMatchUncertain,
       isExamMatchUncertain: submission.isExamMatchUncertain,
       studentId: submission.studentId,
@@ -463,6 +471,16 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
 
     if (!student || student.classId !== targetClassId) {
       return NextResponse.json({ error: 'Ungültiger Schüler für diese Klasse.' }, { status: 400 });
+    }
+
+    if (await isStudentArchived(studentId)) {
+      return NextResponse.json(
+        {
+          error:
+            'Archivierte Schüler/innen können nicht für neue Zuordnungen ausgewählt werden. Stelle die Person zuerst wieder her.',
+        },
+        { status: 400 }
+      );
     }
 
     // Check if a submission already exists for this exam and student

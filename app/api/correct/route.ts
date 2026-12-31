@@ -39,6 +39,7 @@ import {
 } from '@/lib/payload-limits';
 import { validateStudentExamUpload, validateReferenceUpload } from '@/lib/document-validation';
 import { isClassArchived } from '@/lib/class-archive';
+import { isStudentArchived, getArchivedStudentIds } from '@/lib/student-archive';
 import { extractFormDataReferenceInput, serializeReferenceFiles } from '@/lib/reference-upload';
 import crypto from 'crypto';
 
@@ -90,7 +91,8 @@ export async function POST(request: Request) {
     }
 
     const formData = await request.formData();
-    const studentId = formData.get('studentId') as string | null; // Can be null for AI Auto-matching
+    const rawStudentId = formData.get('studentId') as string | null; // Can be null for AI Auto-matching
+    const studentId = rawStudentId && (await isStudentArchived(rawStudentId)) ? null : rawStudentId;
     const classId = formData.get('classId') as string | null;
     const examId = formData.get('examId') as string | null; // For existing exams
     const overwrite = formData.get('overwrite') === 'true';
@@ -600,9 +602,11 @@ export async function POST(request: Request) {
         let classStudentsList: { id: string; name: string }[] = [];
 
         if (!matchedStudentId) {
-          classStudentsList = await db.student.findMany({
+          const allClassStudents = await db.student.findMany({
             where: { classId },
           });
+          const archivedStudentIds = await getArchivedStudentIds(allClassStudents.map((s) => s.id));
+          classStudentsList = allClassStudents.filter((s) => !archivedStudentIds.has(s.id));
           const matchResult = matchStudentByNameWithConfidence(
             extractedStudentName || '',
             classStudentsList,
