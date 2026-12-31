@@ -18,8 +18,9 @@ export const SECURITY_HEADERS = {
 } as const;
 
 /**
- * Bewusst oeffentliche API-Endpunkte (Authentifizierungs-Workflows, OAuth-Konfigurationskatalog
- * sowie Token-basierte Mobile-QR-Relay-Endpunkte), die ohne bestehendes Session-Cookie erreichbar sind.
+ * Bewusst oeffentliche API-Endpunkte (Authentifizierungs-Workflows, OAuth-Konfigurationskatalog,
+ * Datenbank-Health-Check sowie Token-basierte Mobile-QR-Relay-Endpunkte), die ohne bestehendes
+ * Session-Cookie erreichbar sind.
  * Alle uebrigen /api/* Endpunkte sind mandantengebunden und antworten ohne gueltige Session
  * strikt mit HTTP 401 (fail-closed), einheitlich mit /api/auth/me.
  */
@@ -36,6 +37,7 @@ export const PUBLIC_API_ENDPOINTS = [
   '/api/auth/oauth/link-confirm',
   '/api/auth/oauth/link-send-email',
   '/api/auth/oauth/link-confirm-email',
+  '/api/health/db', // Bewusst oeffentlicher DB-Health-Check ohne Mandantendaten
   '/api/mobile-relay/upload', // Authentifiziert ueber kurzlebiges Mobile-Relay-JWT
 ] as const;
 
@@ -160,8 +162,16 @@ function applySlidingRenewalCookie(
 }
 
 export async function proxy(request: NextRequest) {
-  const session = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const { pathname } = request.nextUrl;
+  const normalizedPath = pathname.replace(/\/+$/, '') || '/';
+
+  // DB-Health-Endpoint ohne Session-Verifikation durchreichen, damit Monitoring und
+  // Browser-Aufrufe auch bei gestoerter DB-Verbindung direkt den Route-Handler erreichen
+  if (normalizedPath === '/api/health/db') {
+    return applySecurityHeaders(NextResponse.next(), pathname);
+  }
+
+  const session = request.cookies.get(SESSION_COOKIE_NAME)?.value;
 
   // Verify the session token cryptographically and against server-side lifecycle & revocation state
   const verified = session ? await verifySessionToken(session, { renewIfEligible: true }) : null;

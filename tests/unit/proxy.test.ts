@@ -112,13 +112,15 @@ describe('Edge Proxy Security Headers & API Fail-Closed Protection (proxy.ts)', 
     expect(relayPostRes.status).toBe(401);
   });
 
-  it('explicitly marks intentionally public catalog and auth endpoints as public (Issue #101)', async () => {
+  it('explicitly marks intentionally public catalog, health, and auth endpoints as public (Issue #101, #135)', async () => {
     expect(PUBLIC_API_ENDPOINTS).toContain('/api/auth/oauth/providers');
+    expect(PUBLIC_API_ENDPOINTS).toContain('/api/health/db');
     expect(PROTECTED_API_PREFIXES).toEqual(
       expect.arrayContaining(['/api/exams', '/api/classes', '/api/subjects', '/api/submissions'])
     );
 
     expect(isPublicApiEndpoint('/api/auth/oauth/providers', 'GET')).toBe(true);
+    expect(isPublicApiEndpoint('/api/health/db', 'GET')).toBe(true);
     expect(isPublicApiEndpoint('/api/auth/login', 'POST')).toBe(true);
     expect(isPublicApiEndpoint('/api/auth/register', 'POST')).toBe(true);
     expect(isPublicApiEndpoint('/api/auth/oauth/google', 'GET')).toBe(true);
@@ -130,6 +132,12 @@ describe('Edge Proxy Security Headers & API Fail-Closed Protection (proxy.ts)', 
       new NextRequest('http://localhost:3000/api/auth/oauth/providers')
     );
     expect(publicRes.status).toBe(200);
+
+    const dbHealthRes = await proxy(new NextRequest('http://localhost:3000/api/health/db'));
+    expect(dbHealthRes.status).toBe(200);
+    expect(dbHealthRes.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(dbHealthRes.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(dbHealthRes.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
   });
 });
 
