@@ -199,6 +199,83 @@ export function buildFeedbackPrintHref(
 }
 
 /**
+ * Normalizes a Next.js route parameter (`string | string[] | undefined`) into a trimmed
+ * non-empty submission ID, falling back to an optional entity ID so `undefined` is never
+ * coerced into the literal string `"undefined"`.
+ */
+export function resolveSubmissionIdParam(
+  routeParam: string | string[] | null | undefined,
+  fallbackId?: string | null
+): string | null {
+  const raw = Array.isArray(routeParam) ? routeParam[0] : routeParam;
+  const trimmedParam = typeof raw === 'string' ? raw.trim() : '';
+  if (trimmedParam) return trimmedParam;
+  const trimmedFallback = typeof fallbackId === 'string' ? fallbackId.trim() : '';
+  return trimmedFallback || null;
+}
+
+export interface OpenFeedbackPrintViewOptions {
+  examId: string | null | undefined;
+  submissionId?: string | string[] | null;
+  fallbackSubmissionId?: string | null;
+  /** Primary same-tab SPA navigation (e.g. Next.js `router.push`). */
+  navigate: (href: string) => void;
+  /** Same-tab navigation fallback if SPA navigation throws (e.g. `window.location.assign`). */
+  fallbackNavigate?: (href: string) => void;
+  /** Fallback print action invoked only when no print view URL can be built (missing examId). */
+  fallbackPrint?: () => void;
+  /** Optional UI event whose default action is prevented before navigation. */
+  event?: { preventDefault?: () => void };
+}
+
+export type OpenFeedbackPrintViewResult =
+  | { action: 'navigate'; href: string }
+  | { action: 'fallback-navigate'; href: string }
+  | { action: 'print'; href: null }
+  | { action: 'noop'; href: null };
+
+/**
+ * Deterministically opens the feedback print view in the current tab (Issue #144).
+ *
+ * Never calls `window.open(...)`, ensuring no stray `about:blank` tab or popup window can be
+ * left behind. When a valid print view URL (`/exams/<examId>/print?submissionId=<id>`) exists,
+ * navigates strictly in the current tab (with an optional same-tab fallback if SPA routing throws)
+ * and never triggers `fallbackPrint`. Only when `examId` is unavailable does it fall back to
+ * `fallbackPrint`.
+ */
+export function openFeedbackPrintView(
+  options: OpenFeedbackPrintViewOptions
+): OpenFeedbackPrintViewResult {
+  options.event?.preventDefault?.();
+
+  const resolvedSubmissionId = resolveSubmissionIdParam(
+    options.submissionId,
+    options.fallbackSubmissionId
+  );
+  const printHref = buildFeedbackPrintHref(options.examId, resolvedSubmissionId);
+
+  if (printHref) {
+    try {
+      options.navigate(printHref);
+      return { action: 'navigate', href: printHref };
+    } catch (error) {
+      if (options.fallbackNavigate) {
+        options.fallbackNavigate(printHref);
+        return { action: 'fallback-navigate', href: printHref };
+      }
+      throw error;
+    }
+  }
+
+  if (options.fallbackPrint) {
+    options.fallbackPrint();
+    return { action: 'print', href: null };
+  }
+
+  return { action: 'noop', href: null };
+}
+
+/**
  * Filters feedback sheets on /exams/[id]/print when a target submissionId is provided
  * via query parameter.
  * IMPORTANT: If an explicit targetSubmissionId is requested and not found in `sheets`,
