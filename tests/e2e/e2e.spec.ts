@@ -309,6 +309,7 @@ test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
 
   test('2. Seeded Teacher Login (Konto B) -> Two-Account Isolation (#103) -> Correction Workspace (/correct/[id]) -> Resolve AI Uncertainty -> Speed-Grading Sibling Navigation', async ({
     page,
+    browser,
   }) => {
     await page.goto('/login');
     await page
@@ -382,7 +383,77 @@ test.describe('Full E2E Teacher & Mobile QR Relay Workflows', () => {
     await nextStudentBtn.click();
     await expect(page.getByText(/Sehr gut gelöst!/i).first()).toBeVisible();
 
-    // Verify "Feedback drucken" deterministically opens print view in current tab with zero stray about:blank tabs (#144)
+    const sarahCorrectUrl = page.url();
+    const authCookies = await page.context().cookies();
+
+    // Verify fresh-page first click on "Feedback drucken" across 3 cold browser contexts (#144)
+    for (let trial = 0; trial < 3; trial++) {
+      const freshContext = await browser.newContext();
+      try {
+        await freshContext.addCookies(authCookies);
+        const freshPage = await freshContext.newPage();
+
+        const freshOpenedPopups: string[] = [];
+        freshContext.on('page', (newPage) => {
+          freshOpenedPopups.push(newPage.url());
+        });
+
+        await freshPage.addInitScript(() => {
+          const w = window as unknown as {
+            __e2eWindowOpenCalls?: number;
+            __e2eWindowPrintCalls?: number;
+          };
+          w.__e2eWindowOpenCalls = 0;
+          w.__e2eWindowPrintCalls = 0;
+
+          const origOpen = window.open.bind(window);
+          window.open = function (...args: Parameters<typeof window.open>) {
+            w.__e2eWindowOpenCalls = (w.__e2eWindowOpenCalls || 0) + 1;
+            return origOpen(...args);
+          };
+
+          const origPrint = window.print.bind(window);
+          window.print = function () {
+            w.__e2eWindowPrintCalls = (w.__e2eWindowPrintCalls || 0) + 1;
+            return origPrint();
+          };
+        });
+
+        await freshPage.goto(sarahCorrectUrl);
+        const freshPrintBtn = freshPage.getByRole('button', { name: 'Feedback drucken' });
+        await expect(freshPrintBtn).toBeVisible();
+        await expect(freshPage.locator('[target="_blank"]')).toHaveCount(0);
+
+        await freshPrintBtn.click();
+
+        await expect(freshPage).toHaveURL(/\/exams\/.+\/print\?submissionId=.+/);
+        await expect(freshPage.locator('.print-page')).toHaveCount(1);
+        await expect(freshPage.getByText(/Schüler: Sarah Tobler/i)).toBeVisible();
+        await expect(freshPage.getByText(/Max Mustermann/i)).toHaveCount(0);
+        await expect(freshPage.locator('[target="_blank"]')).toHaveCount(0);
+        await freshPage.waitForLoadState('networkidle');
+
+        expect(freshOpenedPopups).toHaveLength(0);
+        expect(freshContext.pages()).toHaveLength(1);
+        expect(freshContext.pages().map((p) => p.url())).not.toContain('about:blank');
+
+        const spyCounts = await freshPage.evaluate(() => {
+          const w = window as unknown as {
+            __e2eWindowOpenCalls?: number;
+            __e2eWindowPrintCalls?: number;
+          };
+          return {
+            windowOpenCalls: w.__e2eWindowOpenCalls ?? 0,
+            windowPrintCalls: w.__e2eWindowPrintCalls ?? 0,
+          };
+        });
+        expect(spyCounts).toEqual({ windowOpenCalls: 0, windowPrintCalls: 0 });
+      } finally {
+        await freshContext.close();
+      }
+    }
+
+    // Verify "Feedback drucken" also stays clean across same-session round-trips (#144)
     const openedPopups: string[] = [];
     page.context().on('page', (newPage) => {
       openedPopups.push(newPage.url());
